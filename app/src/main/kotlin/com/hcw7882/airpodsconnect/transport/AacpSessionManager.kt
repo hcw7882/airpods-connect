@@ -1,7 +1,9 @@
 package com.hcw7882.airpodsconnect.transport
 
 import android.bluetooth.BluetoothDevice
+import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothSocket
+import android.content.Context
 import android.util.Log
 import com.hcw7882.airpodsconnect.protocol.*
 import kotlinx.coroutines.*
@@ -18,6 +20,7 @@ import java.io.IOException
  *   (unless EarDetectionRouter initiated an internal speaker-reroute suspension).
  */
 class AacpSessionManager(
+    private val context: Context,
     private val socketFactory: L2capSocketFactory = L2capSocketFactory(),
     private val scope: CoroutineScope,
     private val getHandshakeProfile: () -> HandshakeProfile,
@@ -85,9 +88,21 @@ class AacpSessionManager(
             while (isActive && allowAutoReconnect) {
                 try {
                     framer.reset()
-                    val result = socketFactory.createBrEdrSocket(device, AacpCodec.PSM_AACP, secure = true).getOrThrow()
+                    val adapter = context.getSystemService(BluetoothManager::class.java)?.adapter
+                        ?: throw IllegalStateException("BluetoothAdapter unavailable (BluetoothManager.adapter is null)")
+                    val result = socketFactory.createBrEdrSocket(adapter, device, AacpCodec.PSM_AACP, secure = true).getOrThrow()
                     val sock = result.socket
-                    sock.connect()
+                    try {
+                        sock.connect()
+                    } catch (e: CancellationException) {
+                        runCatching { sock.close() }
+                        throw e
+                    } catch (e: Exception) {
+                        runCatching { sock.close() }
+                        val detail = "L2CAP connect() failed (ctor #${result.matchedSignatureIndex}, PSM 0x1001): ${e.toDetailedString()}"
+                        Log.e(TAG, detail, e)
+                        throw IOException(detail, e)
+                    }
                     socket = sock
                     backoffMs = 1_000L
 
@@ -98,9 +113,15 @@ class AacpSessionManager(
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    Log.w(TAG, "AACP session dropped: ${e.message}")
+                    val detail = if (e is IOException && e.message?.startsWith("L2CAP connect() failed") == true) {
+                        e.message!!
+                    } else {
+                        val d = e.toDetailedString()
+                        Log.w(TAG, "AACP session dropped: $d", e)
+                        d
+                    }
                     closeSocketQuietly()
-                    onDisconnected(e.message)
+                    onDisconnected(detail)
                     if (!allowAutoReconnect) break
 
                     // If v8 handshake dropped quickly on older firmware, fall back to v2 on next retry

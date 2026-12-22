@@ -30,6 +30,7 @@ import com.hcw7882.airpodsconnect.system.SystemMetadataPublisher
 import com.hcw7882.airpodsconnect.transport.AacpSessionManager
 import com.hcw7882.airpodsconnect.transport.AttOnDemandClient
 import com.hcw7882.airpodsconnect.transport.BleContinuityScanner
+import com.hcw7882.airpodsconnect.transport.toDetailedString
 import com.hcw7882.airpodsconnect.widget.AirPodsGlanceWidget
 import kotlinx.coroutines.*
 
@@ -114,7 +115,7 @@ class AirPodsForegroundService : Service(), AirPodsCommandHandler {
             )
         }
 
-        attClient = AttOnDemandClient()
+        attClient = AttOnDemandClient(context = this)
         caDucker = ConversationalAwarenessDucker(this, serviceScope)
         popupManager = PopupOverlayManager(this, serviceScope)
         earRouter = EarDetectionRouter(this) { suspended ->
@@ -147,6 +148,7 @@ class AirPodsForegroundService : Service(), AirPodsCommandHandler {
         )
 
         sessionManager = AacpSessionManager(
+            context = this,
             scope = serviceScope,
             getHandshakeProfile = { AirPodsServiceBus.state.value.preferences.handshakeProfile },
             onConnected = { device, ctorIdx ->
@@ -492,7 +494,13 @@ class AirPodsForegroundService : Service(), AirPodsCommandHandler {
         res.onSuccess { bytes ->
             AirPodsServiceBus.appendTrace("RX", "ATT ${handle.label} (0x${handle.handle.toString(16)})", bytes.toHexString())
         }.onFailure { err ->
-            AirPodsServiceBus.appendTrace("SYS", "ATT ${handle.label} failed", err.message ?: "error")
+            val detail = if (err.message?.startsWith("ATT L2CAP connect() failed") == true) {
+                err.message!!
+            } else {
+                err.toDetailedString()
+            }
+            AirPodsServiceBus.appendTrace("SYS", "ATT ${handle.label} failed", detail)
+            AirPodsServiceBus.updateState { it.copy(lastError = detail) }
         }
         return res
     }

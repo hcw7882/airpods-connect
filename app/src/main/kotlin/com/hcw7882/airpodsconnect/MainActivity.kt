@@ -1,10 +1,15 @@
 package com.hcw7882.airpodsconnect
 
 import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -145,9 +150,37 @@ class MainActivity : ComponentActivity() {
                         }
                     },
                     onClearTraces = { AirPodsServiceBus.clearTraces() },
+                    onCopyDebugTrace = { copyDebugTraceToClipboard(state, traces, diagnostics) },
                 )
             }
         }
+    }
+
+    private fun copyDebugTraceToClipboard(
+        state: AirPodsState,
+        traces: List<TraceEntry>,
+        diagnostics: OnePlusDiagnostics,
+    ) {
+        val appVersion = runCatching {
+            val info = packageManager.getPackageInfo(packageName, PackageManager.PackageInfoFlags.of(0))
+            "${info.versionName ?: "unknown"} (${info.longVersionCode})"
+        }.getOrDefault("unknown")
+        val deviceSummary = "${Build.MANUFACTURER} ${Build.MODEL} / Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})"
+        val vendorIdSummary = "installed=${diagnostics.vendorIdHelperInstalled}, toggleActive=${diagnostics.vendorIdToggleActive}"
+        val summary = DebugTraceFormatter.formatDiagnosticSummary(
+            appVersion = appVersion,
+            deviceSummary = deviceSummary,
+            overlayStatus = diagnostics.overlayStatus.name,
+            ignoringBatteryOptimizations = diagnostics.ignoringBatteryOptimizations,
+            canDrawOverlays = diagnostics.canDrawOverlays,
+            hasBluetoothPrivileged = diagnostics.hasBluetoothPrivileged,
+            vendorIdHelperSummary = vendorIdSummary,
+            state = state,
+            traces = traces,
+        )
+        val cm = getSystemService(ClipboardManager::class.java)
+        cm?.setPrimaryClip(ClipData.newPlainText("AirPods Connect Debug Trace", summary))
+        Toast.makeText(this, "Debug trace copied to clipboard", Toast.LENGTH_SHORT).show()
     }
 
     private fun openBatteryOptimizationSettings() {
@@ -233,6 +266,7 @@ private fun AirPodsDashboardScreen(
     onPreviewPopup: (PopupStyle) -> Unit,
     onReadAtt: (AttHandle) -> Unit,
     onClearTraces: () -> Unit,
+    onCopyDebugTrace: () -> Unit,
 ) {
     Surface(modifier = Modifier.fillMaxSize()) {
         Column(
@@ -690,8 +724,15 @@ private fun AirPodsDashboardScreen(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text("Live AACP Trace (${traces.size}) · IRK: ${if (state.hasStoredKeys) "Saved" else "Pending"}", style = MaterialTheme.typography.titleSmall)
-                TextButton(onClick = onClearTraces) { Text("Clear") }
+                Text(
+                    "Live AACP Trace (${traces.size}) · IRK: ${if (state.hasStoredKeys) "Saved" else "Pending"}",
+                    style = MaterialTheme.typography.titleSmall,
+                    modifier = Modifier.weight(1f),
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    TextButton(onClick = onCopyDebugTrace) { Text("Copy Log") }
+                    TextButton(onClick = onClearTraces) { Text("Clear") }
+                }
             }
             ElevatedCard(Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {

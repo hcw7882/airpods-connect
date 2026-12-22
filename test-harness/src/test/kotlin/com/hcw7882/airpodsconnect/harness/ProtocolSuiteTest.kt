@@ -668,4 +668,56 @@ class ProtocolSuiteTest {
         assertTrue(engine.onBleReport(open, nowMs = 2_000L, screenInteractive = true, prefs = prefs))
         assertTrue(engine.onActiveConnect(nowMs = 20_000L, screenInteractive = true, prefs = prefs))
     }
+
+    @Test
+    fun `DebugTraceFormatter redacts MACs and 0x0031 Magic Keys while preserving diagnostic context`() {
+        assertEquals(
+            "Peer AA:BB:CC:**:**:** switched from 11:22:33:**:**:**",
+            DebugTraceFormatter.redactBluetoothMacs("Peer AA:BB:CC:DD:EE:FF switched from 11:22:33:44:55:66"),
+        )
+
+        val keysHex = "04 00 04 00 31 00 02 01 00 10 00 AA BB CC DD EE FF 01 02 03 04 05 06 07 08 09 0A"
+        assertEquals("<REDACTED_MAGIC_KEYS>", DebugTraceFormatter.sanitizeTraceHex("MagicKeys", keysHex))
+        assertEquals("<REDACTED_MAGIC_KEYS>", DebugTraceFormatter.sanitizeTraceHex("KeysReceived", "11 22 33"))
+        assertEquals("04 00 04 00 09 00 0D 02 00 00 00", DebugTraceFormatter.sanitizeTraceHex("Control", "04 00 04 00 09 00 0D 02 00 00 00"))
+
+        val state = AirPodsState(
+            deviceName = "AirPods Pro 2",
+            macAddress = "AA:BB:CC:DD:EE:FF",
+            firmwareVersion = "9A348",
+            connectionSource = ConnectionSource.AACP_ACTIVE,
+            serviceRunning = true,
+            a2dpConnected = true,
+            hfpConnected = false,
+            hasStoredKeys = true,
+            lastError = "L2CAP connect() failed for AA:BB:CC:DD:EE:FF",
+        )
+        val traces = listOf(
+            TraceEntry(1_700_000_000_000L, "RX", "KeysReceived", keysHex),
+            TraceEntry(1_700_000_000_100L, "SYS", "Connect AA:BB:CC:DD:EE:FF", "DE:AD:BE:EF:00:01"),
+        )
+        val report = DebugTraceFormatter.formatDiagnosticSummary(
+            appVersion = "0.5.1 (6)",
+            deviceSummary = "OnePlus CPH2653 / Android 17 (API 37)",
+            overlayStatus = "DISABLED_OK",
+            ignoringBatteryOptimizations = true,
+            canDrawOverlays = false,
+            hasBluetoothPrivileged = false,
+            vendorIdHelperSummary = "installed=false, toggleActive=false",
+            state = state,
+            traces = traces,
+        )
+
+        assertTrue(report.contains("App Version: 0.5.1 (6)"))
+        assertTrue(report.contains("OPlus Overlay: DISABLED_OK"))
+        assertTrue(report.contains("a2dp=true, hfp=false, aacp=true"))
+        assertTrue(report.contains("Handshake Profile: ${state.preferences.handshakeProfile.label}"))
+        assertTrue(report.contains("Firmware: 9A348"))
+        assertTrue(report.contains("AA:BB:CC:**:**:**"))
+        assertTrue(report.contains("DE:AD:BE:**:**:**"))
+        assertTrue(report.contains("<REDACTED_MAGIC_KEYS>"))
+        assertFalse(report.contains("DD:EE:FF"))
+        assertFalse(report.contains("EF:00:01"))
+        assertFalse(report.contains("01 02 03 04 05 06"))
+    }
 }

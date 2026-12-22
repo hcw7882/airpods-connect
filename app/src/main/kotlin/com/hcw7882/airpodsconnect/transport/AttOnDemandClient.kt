@@ -1,20 +1,30 @@
 package com.hcw7882.airpodsconnect.transport
 
 import android.bluetooth.BluetoothDevice
+import android.bluetooth.BluetoothManager
+import android.content.Context
+import android.util.Log
 import com.hcw7882.airpodsconnect.protocol.AacpCodec
 import com.hcw7882.airpodsconnect.protocol.AttHandle
 import com.hcw7882.airpodsconnect.protocol.HearingAidCodec
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import java.io.IOException
 
 /**
  * On-demand ATT over BR/EDR (L2CAP PSM 0x001f) client.
  * Invariant: never hold PSM 0x001f open permanently; open, transact, and close <= 5000 ms.
  */
 class AttOnDemandClient(
+    private val context: Context,
     private val socketFactory: L2capSocketFactory = L2capSocketFactory(),
 ) {
+    companion object {
+        private const val TAG = "AirPodsConnect"
+    }
+
     suspend fun readHandle(
         device: BluetoothDevice,
         target: AttHandle,
@@ -22,9 +32,20 @@ class AttOnDemandClient(
     ): Result<ByteArray> = withContext(Dispatchers.IO) {
         runCatching {
             withTimeout(timeoutMs) {
-                val sock = socketFactory.createBrEdrSocket(device, AacpCodec.PSM_ATT, secure = true).getOrThrow().socket
+                val adapter = context.getSystemService(BluetoothManager::class.java)?.adapter
+                    ?: error("BluetoothAdapter unavailable (BluetoothManager.adapter is null)")
+                val result = socketFactory.createBrEdrSocket(adapter, device, AacpCodec.PSM_ATT, secure = true).getOrThrow()
+                val sock = result.socket
                 sock.use { s ->
-                    s.connect()
+                    try {
+                        s.connect()
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        val detail = "ATT L2CAP connect() failed (ctor #${result.matchedSignatureIndex}, PSM 0x001f): ${e.toDetailedString()}"
+                        Log.e(TAG, detail, e)
+                        throw IOException(detail, e)
+                    }
                     val req = HearingAidCodec.buildAttReadRequest(target.handle)
                     s.outputStream.write(req)
                     s.outputStream.flush()
@@ -49,9 +70,20 @@ class AttOnDemandClient(
     ): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
             withTimeout(timeoutMs) {
-                val sock = socketFactory.createBrEdrSocket(device, AacpCodec.PSM_ATT, secure = true).getOrThrow().socket
+                val adapter = context.getSystemService(BluetoothManager::class.java)?.adapter
+                    ?: error("BluetoothAdapter unavailable (BluetoothManager.adapter is null)")
+                val result = socketFactory.createBrEdrSocket(adapter, device, AacpCodec.PSM_ATT, secure = true).getOrThrow()
+                val sock = result.socket
                 sock.use { s ->
-                    s.connect()
+                    try {
+                        s.connect()
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        val detail = "ATT L2CAP connect() failed (ctor #${result.matchedSignatureIndex}, PSM 0x001f): ${e.toDetailedString()}"
+                        Log.e(TAG, detail, e)
+                        throw IOException(detail, e)
+                    }
                     val req = HearingAidCodec.buildAttWriteRequest(target.handle, payload)
                     s.outputStream.write(req)
                     s.outputStream.flush()

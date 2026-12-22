@@ -11,8 +11,8 @@ android {
         applicationId = "com.hcw7882.airpodsconnect"
         minSdk = 35
         targetSdk = 37
-        versionCode = 5
-        versionName = "0.5.0"
+        versionCode = 6
+        versionName = "0.5.1"
     }
 
     dependenciesInfo {

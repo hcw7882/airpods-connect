@@ -19,12 +19,13 @@ class AirPodsApplication : Application() {
         super.attachBaseContext(base)
         runCatching {
             HiddenApiBypass.addHiddenApiExemptions(
+                "Landroid/bluetooth/BluetoothAdapter;",
                 "Landroid/bluetooth/BluetoothSocket;",
                 "Landroid/bluetooth/BluetoothDevice;",
                 "Landroid/bluetooth/BluetoothA2dp;",
                 "Landroid/bluetooth/BluetoothHeadset;",
             )
-            Log.i(TAG, "HiddenApiBypass exemptions registered for BluetoothSocket/Device/A2dp/Headset")
+            Log.i(TAG, "HiddenApiBypass exemptions registered for BluetoothAdapter/Socket/Device/A2dp/Headset")
         }.onFailure {
             Log.w(TAG, "HiddenApiBypass registration failed: ${it.message}")
         }
