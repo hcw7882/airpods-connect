@@ -7,12 +7,36 @@ object StateReducer {
     fun reduce(current: AirPodsState, event: AacpEvent, localHostMac: String? = null): AirPodsState = when (event) {
         is AacpEvent.BatteryReport -> current.copy(
             battery = current.battery.copy(
-                leftPercent = event.battery.leftPercent ?: current.battery.leftPercent,
-                rightPercent = event.battery.rightPercent ?: current.battery.rightPercent,
-                casePercent = event.battery.casePercent ?: current.battery.casePercent,
-                leftCharging = event.battery.leftCharging,
-                rightCharging = event.battery.rightCharging,
-                caseCharging = event.battery.caseCharging,
+                leftPercent = when {
+                    event.leftDisconnected -> null
+                    event.leftPresent -> event.battery.leftPercent
+                    else -> current.battery.leftPercent
+                },
+                rightPercent = when {
+                    event.rightDisconnected -> null
+                    event.rightPresent -> event.battery.rightPercent
+                    else -> current.battery.rightPercent
+                },
+                casePercent = when {
+                    event.caseDisconnected -> null
+                    event.casePresent -> event.battery.casePercent
+                    else -> current.battery.casePercent
+                },
+                leftCharging = when {
+                    event.leftDisconnected -> false
+                    event.leftPresent -> event.battery.leftCharging
+                    else -> current.battery.leftCharging
+                },
+                rightCharging = when {
+                    event.rightDisconnected -> false
+                    event.rightPresent -> event.battery.rightCharging
+                    else -> current.battery.rightCharging
+                },
+                caseCharging = when {
+                    event.caseDisconnected -> false
+                    event.casePresent -> event.battery.caseCharging
+                    else -> current.battery.caseCharging
+                },
             ),
         )
 
@@ -66,6 +90,20 @@ object StateReducer {
             )
         }
 
+        is AacpEvent.HearingAccommodationReceived -> {
+            val baseConfig = current.features.hearingAidConfig ?: HearingAidConfig()
+            current.copy(
+                features = current.features.copy(
+                    hearingAidConfig = baseConfig.copy(
+                        leftAudiogramDb = event.leftEq,
+                        rightAudiogramDb = event.rightEq,
+                        phoneAccommodationEnabled = event.phoneEnabled,
+                        mediaAccommodationEnabled = event.mediaEnabled,
+                    ),
+                ),
+            )
+        }
+
         is AacpEvent.KeysReceived -> current.copy(hasStoredKeys = true)
 
         is AacpEvent.DeviceInfoReceived -> current.copy(
@@ -107,6 +145,18 @@ object StateReducer {
             )
             AacpCodec.CMD_EAR_DETECTION -> current.copy(
                 features = current.features.copy(earDetectionEnabled = enabled)
+            )
+            AacpCodec.CMD_HEARING_AID -> current.copy(
+                features = current.features.copy(
+                    hearingAidEnrolled = ev.data1 == 0x01.toByte(),
+                    hearingAidEnabled = ev.data2 == 0x01.toByte(),
+                )
+            )
+            AacpCodec.CMD_HPS_GAIN_SWIPE -> current.copy(
+                features = current.features.copy(hpsGainSwipeEnabled = enabled)
+            )
+            AacpCodec.CMD_HEARING_ASSIST -> current.copy(
+                features = current.features.copy(hearingAssistEnabled = enabled)
             )
             AacpCodec.CMD_CASE_SOUNDS -> current.copy(
                 features = current.features.copy(caseSoundsEnabled = enabled)

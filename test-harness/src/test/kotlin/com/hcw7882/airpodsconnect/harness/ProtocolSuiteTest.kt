@@ -9,7 +9,7 @@ class ProtocolSuiteTest {
     @Test
     fun `handshakes, feature flags, and notification mask match AirPods Pro 2 specs`() {
         assertArrayEquals(
-            byteArrayOf(0x04, 0x00, 0x04, 0x00, 0x0F, 0x00, 0xFF.toByte(), 0xFF.toByte(), 0xFE.toByte(), 0xFF.toByte()),
+            byteArrayOf(0x04, 0x00, 0x04, 0x00, 0x0F, 0x00, 0xFF.toByte(), 0xFF.toByte(), 0xFF.toByte(), 0xFF.toByte()),
             AacpCodec.ENABLE_NOTIFICATIONS_PACKET,
         )
         assertArrayEquals(
@@ -719,5 +719,201 @@ class ProtocolSuiteTest {
         assertFalse(report.contains("DD:EE:FF"))
         assertFalse(report.contains("EF:00:01"))
         assertFalse(report.contains("01 02 03 04 05 06"))
+    }
+
+    @Test
+    fun `decodeBattery and StateReducer treat status 0x04, 0x7F, and over-100 as null and clear stale cached levels`() {
+        val initial = AirPodsState(
+            battery = BatteryState(leftPercent = 85, rightPercent = 90, casePercent = 60, leftCharging = true, rightCharging = false, caseCharging = true)
+        )
+        // Right reports status=0x04 (disconnected) level=0x00; Case reports level=0x7F; Left omitted (preserve 85%!)
+        val pkt = byteArrayOf(
+            0x04, 0x00, 0x04, 0x00, 0x04, 0x00, 0x02,
+            0x02, 0x01, 0x00, 0x04, 0x01, // Right disconnected (0x00, status 0x04)
+            0x08, 0x01, 0x7F, 0x02, 0x01, // Case unknown (0x7F)
+        )
+        val ev = AacpCodec.decodeNotification(pkt) as AacpEvent.BatteryReport
+        assertNull(ev.battery.rightPercent)
+        assertFalse(ev.battery.rightCharging)
+        assertTrue(ev.rightDisconnected)
+        assertNull(ev.battery.casePercent)
+        assertTrue(ev.casePresent)
+        assertFalse(ev.leftPresent)
+
+        val reduced = StateReducer.reduce(initial, ev)
+        assertEquals(85, reduced.battery.leftPercent)
+        assertTrue(reduced.battery.leftCharging)
+        assertNull(reduced.battery.rightPercent)
+        assertFalse(reduced.battery.rightCharging)
+        assertNull(reduced.battery.casePercent)
+
+        // level > 100 maps to null
+        val over100Pkt = byteArrayOf(0x04, 0x00, 0x04, 0x00, 0x04, 0x00, 0x01, 0x04, 0x01, 105, 0x02, 0x01)
+        val overEv = AacpCodec.decodeNotification(over100Pkt) as AacpEvent.BatteryReport
+        assertNull(overEv.battery.leftPercent)
+        assertNull(StateReducer.reduce(reduced, overEv).battery.leftPercent)
+    }
+
+    @Test
+    fun `isAppleVendorIdValue recognizes hex and decimal 0x004C representations only`() {
+        assertTrue(isAppleVendorIdValue("0x004C"))
+        assertTrue(isAppleVendorIdValue("0x4c"))
+        assertTrue(isAppleVendorIdValue("004C"))
+        assertTrue(isAppleVendorIdValue("4c"))
+        assertTrue(isAppleVendorIdValue("76"))
+        assertFalse(isAppleVendorIdValue("0x001D"))
+        assertFalse(isAppleVendorIdValue("29"))
+        assertFalse(isAppleVendorIdValue(""))
+        assertFalse(isAppleVendorIdValue(null))
+    }
+
+    @Test
+    fun `HearingAidCodec matches aap_md Audiogram 1 107B packet, Audiogram 2 interpolation, and 0x0053 140B framing`() {
+        // Audiogram 1 from rithvikvibhu/aap.md: 125 Hz and 750 Hz ignored
+        val leftBands = HearingAidCodec.normalizeAudiogram8Bands(
+            mapOf(
+                125 to 30f, 250 to 31f, 500 to 32f, 750 to 33f,
+                1000 to 34f, 2000 to 36f, 3000 to 37f, 4000 to 38f, 6000 to 39f, 8000 to 40f,
+            )
+        )
+        val rightBands = HearingAidCodec.normalizeAudiogram8Bands(
+            mapOf(
+                125 to 50f, 250 to 51f, 500 to 52f, 750 to 53f,
+                1000 to 54f, 2000 to 56f, 3000 to 57f, 4000 to 58f, 6000 to 59f, 8000 to 60f,
+            )
+        )
+        val cfg = HearingAidConfig(
+            leftAudiogramDb = leftBands,
+            rightAudiogramDb = rightBands,
+            amplification = 0f,
+            balance = 0f,
+            tone = 0f,
+            conversationBoost = false,
+            ambientNoiseReduction = 0f,
+            ownVoiceAmplification = 0.5f,
+        )
+        val pkt107 = HearingAidCodec.encodeHearingAidPacket107(cfg)
+        assertEquals(107, pkt107.size)
+        // Header: 52 2A 00 02 02 64 00
+        assertArrayEquals(
+            byteArrayOf(0x52, 0x2A, 0x00, 0x02, 0x02, 0x64, 0x00),
+            pkt107.copyOfRange(0, 7),
+        )
+        // Left 250 Hz = 31.0f (00 00 F8 41), Left 8000 Hz = 40.0f (00 00 20 42)
+        assertArrayEquals(byteArrayOf(0x00, 0x00, 0xF8.toByte(), 0x41), pkt107.copyOfRange(7, 11))
+        assertArrayEquals(byteArrayOf(0x00, 0x00, 0x20, 0x42), pkt107.copyOfRange(35, 39))
+        // Right 250 Hz = 51.0f (00 00 4C 42), Right 8000 Hz = 60.0f (00 00 70 42)
+        assertArrayEquals(byteArrayOf(0x00, 0x00, 0x4C, 0x42), pkt107.copyOfRange(55, 59))
+        assertArrayEquals(byteArrayOf(0x00, 0x00, 0x70, 0x42), pkt107.copyOfRange(83, 87))
+        // Trailing ownVoice constant: 0.5f (00 00 00 3F)
+        assertArrayEquals(byteArrayOf(0x00, 0x00, 0x00, 0x3F), pkt107.copyOfRange(103, 107))
+
+        // Conversation Boost & Balance round-trip (L = amp - bal*0.5, R = amp + bal*0.5)
+        val boosted = cfg.copy(amplification = 0.0f, balance = -1.0f, conversationBoost = true)
+        assertEquals(0.5f, boosted.leftAmplification, 1e-4f)
+        assertEquals(-0.5f, boosted.rightAmplification, 1e-4f)
+        val boosted107 = HearingAidCodec.encodeHearingAidPacket107(boosted)
+        assertArrayEquals(byteArrayOf(0x00, 0x00, 0x80.toByte(), 0x3F), boosted107.copyOfRange(47, 51))
+        val decodedBoosted = HearingAidCodec.decodeHearingAidPacket(boosted107)
+        assertNotNull(decodedBoosted)
+        assertEquals(0.0f, decodedBoosted!!.amplification, 1e-4f)
+        assertEquals(-1.0f, decodedBoosted.balance, 1e-4f)
+        assertTrue(decodedBoosted.conversationBoost)
+        assertEquals(leftBands, decodedBoosted.leftAudiogramDb)
+        assertEquals(rightBands, decodedBoosted.rightAudiogramDb)
+
+        // Audiogram 2 interpolation from rithvikvibhu/aap.md: missing 3000 Hz = avg(2000, 4000)
+        val leftInterp = HearingAidCodec.normalizeAudiogram8Bands(
+            mapOf(250 to 65f, 500 to 70f, 1000 to 70f, 2000 to 70f, 4000 to 85f, 6000 to 85f, 8000 to 90f)
+        )
+        assertEquals(77.5f, leftInterp[4], 1e-4f)
+        assertArrayEquals(byteArrayOf(0x00, 0x00, 0x9B.toByte(), 0x42), HearingAidCodec.encodeLeFloat(leftInterp[4]))
+        val rightInterp = HearingAidCodec.normalizeAudiogram8Bands(
+            mapOf(250 to 20f, 500 to 20f, 1000 to 20f, 2000 to 20f, 4000 to 25f, 6000 to 35f, 8000 to 50f)
+        )
+        assertEquals(22.5f, rightInterp[4], 1e-4f)
+        assertArrayEquals(byteArrayOf(0x00, 0x00, 0xB4.toByte(), 0x41), HearingAidCodec.encodeLeFloat(rightInterp[4]))
+
+        // 140-byte 0x0053 Headphone Accommodation round-trip through AacpStreamFramer + AacpCodec + StateReducer
+        val pkt140 = HearingAidCodec.encodeHearingAccommodationPacket140(
+            phoneEnabled = true,
+            mediaEnabled = false,
+            leftEq = leftBands,
+            rightEq = rightBands,
+        )
+        assertEquals(140, pkt140.size)
+        assertEquals(0x84.toByte(), pkt140[6])
+        assertEquals(0x00.toByte(), pkt140[7])
+        assertEquals(0x01.toByte(), pkt140[10])
+        assertEquals(0x02.toByte(), pkt140[11])
+
+        val framer = AacpStreamFramer()
+        assertTrue(framer.feed(pkt140.copyOfRange(0, 60)).isEmpty())
+        val frames = framer.feed(pkt140.copyOfRange(60, 140))
+        assertEquals(1, frames.size)
+        assertArrayEquals(pkt140, frames[0])
+
+        val ev = AacpCodec.decodeNotification(frames[0]) as AacpEvent.HearingAccommodationReceived
+        assertTrue(ev.phoneEnabled)
+        assertFalse(ev.mediaEnabled)
+        assertEquals(leftBands, ev.leftEq)
+        assertEquals(rightBands, ev.rightEq)
+
+        val stateAfterAcc = StateReducer.reduce(AirPodsState(), ev)
+        assertEquals(true, stateAfterAcc.features.hearingAidConfig?.phoneAccommodationEnabled)
+        assertEquals(false, stateAfterAcc.features.hearingAidConfig?.mediaAccommodationEnabled)
+        assertEquals(leftBands, stateAfterAcc.features.hearingAidConfig?.leftAudiogramDb)
+    }
+
+    @Test
+    fun `HearingAidCodec Transparency 0x0018, Loud Sound Reduction 0x001B, and 0x2C 0x2F 0x33 control round-trips`() {
+        val transp = TransparencyCustomization.fromSliders(
+            enabled = true,
+            amplification = 1.0f,
+            balance = 0.5f,
+            tone = 0.75f,
+            conversationBoost = true,
+            ambientNoiseReduction = 0.4f,
+            leftEq = List(8) { it.toFloat() },
+            rightEq = List(8) { (it + 10).toFloat() },
+            ownVoiceAmplification = 0.6f,
+        )
+        val raw104 = HearingAidCodec.encodeTransparencyAttValue(transp)
+        assertEquals(104, raw104.size)
+        val decoded104 = HearingAidCodec.decodeTransparencyAttValue(raw104)
+        assertNotNull(decoded104)
+        assertTrue(decoded104!!.enabled)
+        assertTrue(decoded104.conversationBoost)
+        assertEquals(0.75f, decoded104.leftAmplification, 1e-4f)
+        assertEquals(1.25f, decoded104.rightAmplification, 1e-4f)
+        assertEquals(0.75f, decoded104.tone, 1e-4f)
+        assertEquals(0.4f, decoded104.ambientNoiseReduction, 1e-4f)
+        assertEquals(0.6f, decoded104.ownVoiceAmplification!!, 1e-4f)
+
+        val raw100 = HearingAidCodec.encodeTransparencyAttValue(transp.copy(ownVoiceAmplification = null))
+        assertEquals(100, raw100.size)
+        assertNull(HearingAidCodec.decodeTransparencyAttValue(raw100)!!.ownVoiceAmplification)
+
+        assertArrayEquals(byteArrayOf(0x01), HearingAidCodec.encodeLoudSoundReductionAttValue(true))
+        assertArrayEquals(byteArrayOf(0x00), HearingAidCodec.encodeLoudSoundReductionAttValue(false))
+        assertEquals(true, HearingAidCodec.decodeLoudSoundReductionAttValue(byteArrayOf(0x01)))
+        assertEquals(false, HearingAidCodec.decodeLoudSoundReductionAttValue(byteArrayOf(0x00)))
+        assertNull(HearingAidCodec.decodeLoudSoundReductionAttValue(byteArrayOf(0x09)))
+
+        val haCtrl = AacpCodec.encodeHearingAidControl(enrolled = true, enabled = false)
+        assertArrayEquals(byteArrayOf(0x04, 0x00, 0x04, 0x00, 0x09, 0x00, 0x2C, 0x01, 0x02, 0x00, 0x00), haCtrl)
+        val hpsCtrl = AacpCodec.encodeHpsGainSwipe(true)
+        assertArrayEquals(byteArrayOf(0x04, 0x00, 0x04, 0x00, 0x09, 0x00, 0x2F, 0x01, 0x00, 0x00, 0x00), hpsCtrl)
+        val assistCtrl = AacpCodec.encodeHearingAssist(true)
+        assertArrayEquals(byteArrayOf(0x04, 0x00, 0x04, 0x00, 0x09, 0x00, 0x33, 0x01, 0x00, 0x00, 0x00), assistCtrl)
+
+        var state = AirPodsState()
+        state = StateReducer.reduce(state, AacpCodec.decodeNotification(haCtrl))
+        state = StateReducer.reduce(state, AacpCodec.decodeNotification(hpsCtrl))
+        state = StateReducer.reduce(state, AacpCodec.decodeNotification(assistCtrl))
+        assertTrue(state.features.hearingAidEnrolled)
+        assertFalse(state.features.hearingAidEnabled)
+        assertTrue(state.features.hpsGainSwipeEnabled)
+        assertTrue(state.features.hearingAssistEnabled)
     }
 }

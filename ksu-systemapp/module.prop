@@ -1,6 +1,6 @@
 id=airpods_connect_systemapp
 name=AirPods Connect System App Bridge
-version=v0.5.1
-versionCode=6
+version=v0.6.0
+versionCode=8
 author=hcw7882
-description=Installs AirPods Connect into /system/priv-app with BLUETOOTH_PRIVILEGED and MODIFY_PHONE_STATE on OnePlus 15 (KernelSU Next / Magisk).
+description=Installs AirPods Connect into /system/priv-app (BLUETOOTH_PRIVILEGED, MODIFY_PHONE_STATE) and applies runtime-gated resetprop Apple VendorID 0x004C at boot on OnePlus 15 / ColorOS 17 (KernelSU Next / Magisk).

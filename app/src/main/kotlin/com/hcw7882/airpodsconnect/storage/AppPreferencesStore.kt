@@ -5,13 +5,23 @@ import com.hcw7882.airpodsconnect.protocol.AppPreferences
 import com.hcw7882.airpodsconnect.protocol.HandshakeProfile
 import com.hcw7882.airpodsconnect.protocol.IdleHandBackTimeout
 import com.hcw7882.airpodsconnect.protocol.PopupStyle
+import com.hcw7882.airpodsconnect.transport.OplusConflictDetector
 
 class AppPreferencesStore(context: Context) {
     private val prefs = context.getSharedPreferences("airpods_connect_settings", Context.MODE_PRIVATE)
 
     fun load(): AppPreferences {
         val styleName = prefs.getString("popup_style", PopupStyle.FAST_PAIR_BANNER.name)
-        val handshakeName = prefs.getString("handshake_profile", HandshakeProfile.AUTO_V8_WITH_V2_FALLBACK.name)
+        val defaultHandshake = if (OplusConflictDetector.isAppleVendorIdActive()) {
+            HandshakeProfile.AUTO_V8_WITH_V2_FALLBACK
+        } else {
+            HandshakeProfile.LEGACY_V2
+        }
+        val handshakeName = if (prefs.contains("handshake_profile")) {
+            prefs.getString("handshake_profile", defaultHandshake.name)
+        } else {
+            defaultHandshake.name
+        }
         val idleName = prefs.getString("idle_hand_back_timeout", IdleHandBackTimeout.OFF.name)
         return AppPreferences(
             popupStyle = runCatching { PopupStyle.valueOf(styleName ?: "") }.getOrDefault(PopupStyle.FAST_PAIR_BANNER),
@@ -25,7 +35,7 @@ class AppPreferencesStore(context: Context) {
             idleHandBackTimeout = runCatching { IdleHandBackTimeout.valueOf(idleName ?: "") }
                 .getOrDefault(IdleHandBackTimeout.OFF),
             handshakeProfile = runCatching { HandshakeProfile.valueOf(handshakeName ?: "") }
-                .getOrDefault(HandshakeProfile.AUTO_V8_WITH_V2_FALLBACK),
+                .getOrDefault(defaultHandshake),
         )
     }
 

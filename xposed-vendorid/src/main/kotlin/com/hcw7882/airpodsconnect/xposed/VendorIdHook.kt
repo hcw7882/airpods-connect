@@ -10,6 +10,9 @@ import java.io.File
 /**
  * Isolated LSPosed module scoped exclusively to com.android.bluetooth.
  *
+ * LEGACY FALLBACK ONLY: NOT required on OnePlus 15 / ColorOS 17, which reads
+ * `bluetooth.device_id.*` natively via KernelSU Next `resetprop` in `:ksu-systemapp`.
+ *
  * INVARIANTS (ADR-002 & ADR-003):
  * - NEVER hook legacy Fluoride L2CAP flow-control functions (OxygenOS 16 / ColorOS 17 fixed upstream).
  * - Runtime-gated: create `/data/local/tmp/airpods_connect_spoof_004c` (or toggle via root) to enable.

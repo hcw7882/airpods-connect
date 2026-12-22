@@ -27,6 +27,12 @@ interface AirPodsCommandHandler {
     fun updatePreferences(prefs: AppPreferences)
     fun previewPopup(style: PopupStyle)
     suspend fun readAttHandle(handle: AttHandle): Result<ByteArray>
+    suspend fun readLoudSoundReduction(): Result<Boolean>
+    suspend fun setLoudSoundReduction(enabled: Boolean): Result<Unit>
+    suspend fun readTransparencyCustomization(): Result<TransparencyCustomization>
+    suspend fun applyTransparencyCustomization(config: TransparencyCustomization): Result<Unit>
+    fun setHearingAidEnabled(enabled: Boolean)
+    fun setHearingAssistEnabled(enabled: Boolean)
 }
 
 object AirPodsServiceBus {

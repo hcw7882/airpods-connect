@@ -32,6 +32,7 @@ object AacpCodec {
     const val OPCODE_AUDIO_ROUTING_34: Int = 0x0034
     const val OPCODE_CONVERSATION_SPEECH: Int = 0x004B
     const val OPCODE_SET_FEATURE_FLAGS: Int = 0x004D
+    const val OPCODE_HEARING_ACCOMMODATION: Int = 0x0053
 
     // Control command IDs (opcode 0x0009)
     const val CMD_MIC_MODE: Byte = 0x01
@@ -52,8 +53,11 @@ object AacpCodec {
     const val CMD_VOLUME_SWIPE: Byte = 0x25
     const val CMD_ADAPTIVE_VOLUME: Byte = 0x26
     const val CMD_CONVERSATION_DETECT: Byte = 0x28
+    const val CMD_HEARING_AID: Byte = 0x2C
     const val CMD_AUTO_ANC_STRENGTH: Byte = 0x2E
+    const val CMD_HPS_GAIN_SWIPE: Byte = 0x2F
     const val CMD_CASE_SOUNDS: Byte = 0x31
+    const val CMD_HEARING_ASSIST: Byte = 0x33
     const val CMD_ALLOW_OFF_OPTION: Byte = 0x34
     const val CMD_SLEEP_DETECTION: Byte = 0x35
 
@@ -75,10 +79,10 @@ object AacpCodec {
         0xFF.toByte(), 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     )
 
-    /** Standard notification subscription mask (FF FF FE FF) used by modern AirPods clients. */
+    /** Full notification subscription mask (FF FF FF FF). */
     val ENABLE_NOTIFICATIONS_PACKET: ByteArray = byteArrayOf(
         0x04, 0x00, 0x04, 0x00, 0x0F, 0x00,
-        0xFF.toByte(), 0xFF.toByte(), 0xFE.toByte(), 0xFF.toByte(),
+        0xFF.toByte(), 0xFF.toByte(), 0xFF.toByte(), 0xFF.toByte(),
     )
 
     /** Direct Magic Cloud Key query (opcode 0x0030) valid immediately post-handshake. */
@@ -130,6 +134,22 @@ object AacpCodec {
     fun encodeCallControlMode(mode: CallControlMode): ByteArray =
         encodeControlCommand(CMD_CALL_CONTROLS, mode.wireValue)
 
+    /** Hearing Aid (0x2C): data1 = enrolled, data2 = enabled (0x01 = on, 0x02 = off). */
+    fun encodeHearingAidControl(enrolled: Boolean, enabled: Boolean): ByteArray =
+        encodeControlCommand(
+            CMD_HEARING_AID,
+            if (enrolled) 0x01 else 0x02,
+            if (enabled) 0x01 else 0x02,
+        )
+
+    /** Hearing Assist / Media Assist (0x33): 0x01 = on, 0x02 = off. */
+    fun encodeHearingAssist(enabled: Boolean): ByteArray =
+        encodeToggle(CMD_HEARING_ASSIST, enabled)
+
+    /** HPS Gain Swipe (0x2F): 0x01 = on, 0x02 = off. */
+    fun encodeHpsGainSwipe(enabled: Boolean): ByteArray =
+        encodeToggle(CMD_HPS_GAIN_SWIPE, enabled)
+
     /** Requests audio ownership back over AACP (0x0009 cmd 0x06 = 0x01). */
     fun encodeClaimAudio(): ByteArray =
         encodeControlCommand(CMD_OWNS_CONNECTION, 0x01)
@@ -164,6 +184,9 @@ object AacpCodec {
             OPCODE_CONNECTED_DEVICES -> decodeConnectedDevices(frame)
             OPCODE_AUDIO_ROUTING_33, OPCODE_AUDIO_ROUTING_34 -> decodeAudioRoutingFlag(opcode, frame)
             OPCODE_CONVERSATION_SPEECH -> decodeConversationalSpeech(frame)
+            OPCODE_HEARING_ACCOMMODATION ->
+                HearingAidCodec.decodeHearingAccommodationPacket140(frame)
+                    ?: AacpEvent.Unknown(opcode, frame.copyOf())
             OPCODE_MAGIC_KEYS_RESP -> decodeMagicKeys(frame)
             OPCODE_DEVICE_INFO -> decodeDeviceInfo(frame)
             else -> AacpEvent.Unknown(opcode, frame.copyOf())
@@ -225,6 +248,12 @@ object AacpCodec {
         var leftChg = false
         var rightChg = false
         var caseChg = false
+        var leftPresent = false
+        var rightPresent = false
+        var casePresent = false
+        var leftDisconnected = false
+        var rightDisconnected = false
+        var caseDisconnected = false
 
         var offset = 7
         repeat(count) {
@@ -232,18 +261,40 @@ object AacpCodec {
             val component = frame[offset].toInt() and 0xFF
             val level = frame[offset + 2].toInt() and 0xFF
             val status = frame[offset + 3].toInt() and 0xFF
-            val validLevel = if (level in 0..100) level else null
-            val isCharging = status == 0x01
+            val isDisconnected = status == 0x04
+            val validLevel = if (isDisconnected || level == 0x7F || level > 100) null else level
+            val isCharging = !isDisconnected && status == 0x01
 
             when (component) {
-                0x02 -> { right = validLevel; rightChg = isCharging }
-                0x04 -> { left = validLevel; leftChg = isCharging }
-                0x08 -> { caseBat = validLevel; caseChg = isCharging }
+                0x02 -> {
+                    rightPresent = true
+                    rightDisconnected = isDisconnected
+                    right = validLevel
+                    rightChg = isCharging
+                }
+                0x04 -> {
+                    leftPresent = true
+                    leftDisconnected = isDisconnected
+                    left = validLevel
+                    leftChg = isCharging
+                }
+                0x08 -> {
+                    casePresent = true
+                    caseDisconnected = isDisconnected
+                    caseBat = validLevel
+                    caseChg = isCharging
+                }
             }
             offset += 5
         }
         return AacpEvent.BatteryReport(
-            BatteryState(left, right, caseBat, leftChg, rightChg, caseChg)
+            battery = BatteryState(left, right, caseBat, leftChg, rightChg, caseChg),
+            leftPresent = leftPresent,
+            rightPresent = rightPresent,
+            casePresent = casePresent,
+            leftDisconnected = leftDisconnected,
+            rightDisconnected = rightDisconnected,
+            caseDisconnected = caseDisconnected,
         )
     }
 

@@ -129,6 +129,11 @@ class AacpStreamFramer(private val maxBufferSize: Int = 8192) {
                 ExpectedLength.Exact(7 + 5 * count)
             }
             AacpCodec.OPCODE_MAGIC_KEYS_RESP -> computeMagicKeysLength(buf)
+            AacpCodec.OPCODE_HEARING_ACCOMMODATION -> {
+                if (buf.size < 8) return ExpectedLength.NeedMoreBytes
+                val bodyLen = (buf[6].toInt() and 0xFF) or ((buf[7].toInt() and 0xFF) shl 8)
+                if (bodyLen in 4..1024) ExpectedLength.Exact(8 + bodyLen) else ExpectedLength.UnknownOpaque
+            }
             else -> ExpectedLength.UnknownOpaque
         }
     }

@@ -24,15 +24,18 @@ class AacpSessionManager(
     private val socketFactory: L2capSocketFactory = L2capSocketFactory(),
     private val scope: CoroutineScope,
     private val getHandshakeProfile: () -> HandshakeProfile,
+    private val isAppleVendorIdActive: () -> Boolean = { OplusConflictDetector.isAppleVendorIdActive() },
     private val onConnected: (BluetoothDevice, Int) -> Unit,
     private val onHandshakeComplete: () -> Unit = {},
     private val onDisconnected: (String?) -> Unit,
     private val onEvent: (AacpEvent) -> Unit,
     private val onTrace: (direction: String, summary: String, bytes: ByteArray) -> Unit,
+    private val onSystemTrace: (summary: String, detail: String) -> Unit = { _, _ -> },
 ) {
     companion object {
         private const val TAG = "AirPodsConnect"
         private const val AUDIO_RELEASE_GRACE_MS = 3_500L
+        private const val SILENT_V8_RX_TIMEOUT_MS = 3_000L
     }
 
     private val framer = AacpStreamFramer()
@@ -45,6 +48,7 @@ class AacpSessionManager(
     @Volatile private var allowAutoReconnect: Boolean = true
     @Volatile private var internalAudioSuspension: Boolean = false
     @Volatile private var handshakeFallbackedToV2: Boolean = false
+    @Volatile private var rxBytesReceivedInSession: Long = 0L
 
     fun setInternalAudioSuspension(suspended: Boolean) {
         internalAudioSuspension = suspended
@@ -70,7 +74,7 @@ class AacpSessionManager(
 
     fun onAudioProfileConnected(device: BluetoothDevice) {
         releaseGraceJob?.cancel()
-        if (activeDevice?.address == device.address && socket?.isConnected == true) {
+        if (activeDevice?.address == device.address && (socket?.isConnected == true || sessionJob?.isActive == true)) {
             return
         }
         connect(device)
@@ -86,8 +90,10 @@ class AacpSessionManager(
         sessionJob = scope.launch(Dispatchers.IO) {
             var backoffMs = 1_000L
             while (isActive && allowAutoReconnect) {
+                var v8WatchdogJob: Job? = null
                 try {
                     framer.reset()
+                    rxBytesReceivedInSession = 0L
                     val adapter = context.getSystemService(BluetoothManager::class.java)?.adapter
                         ?: throw IllegalStateException("BluetoothAdapter unavailable (BluetoothManager.adapter is null)")
                     val result = socketFactory.createBrEdrSocket(adapter, device, AacpCodec.PSM_AACP, secure = true).getOrThrow()
@@ -107,12 +113,31 @@ class AacpSessionManager(
                     backoffMs = 1_000L
 
                     onConnected(device, result.matchedSignatureIndex)
-                    performHandshakeSequence()
+                    val usedV8 = performHandshakeSequence()
                     onHandshakeComplete()
-                    readLoop(sock)
+
+                    if (usedV8 && getHandshakeProfile() == HandshakeProfile.AUTO_V8_WITH_V2_FALLBACK) {
+                        v8WatchdogJob = launch {
+                            delay(SILENT_V8_RX_TIMEOUT_MS)
+                            if (rxBytesReceivedInSession == 0L && socket === sock && sock.isConnected) {
+                                handshakeFallbackedToV2 = true
+                                Log.w(TAG, "Silent v8 RX timeout (${SILENT_V8_RX_TIMEOUT_MS}ms); falling back to v2 + 0x004D + FF FF FF FF")
+                                onSystemTrace("Silent v8 RX timeout (3s)", "Sending v2 + 0x004D + FF FF FF FF fallback")
+                                sendLegacyV2Sequence()
+                            }
+                        }
+                    }
+
+                    try {
+                        readLoop(sock)
+                    } finally {
+                        v8WatchdogJob?.cancel()
+                    }
                 } catch (e: CancellationException) {
+                    v8WatchdogJob?.cancel()
                     throw e
                 } catch (e: Exception) {
+                    v8WatchdogJob?.cancel()
                     val detail = if (e is IOException && e.message?.startsWith("L2CAP connect() failed") == true) {
                         e.message!!
                     } else {
@@ -232,21 +257,48 @@ class AacpSessionManager(
         }
     }
 
-    private suspend fun performHandshakeSequence() {
+    fun sendHearingAidControl(enrolled: Boolean, enabled: Boolean) {
+        scope.launch(Dispatchers.IO) {
+            writePacket("HearingAid(enrolled=$enrolled, enabled=$enabled)", AacpCodec.encodeHearingAidControl(enrolled, enabled))
+        }
+    }
+
+    fun sendHearingAssist(enabled: Boolean) {
+        scope.launch(Dispatchers.IO) {
+            writePacket("HearingAssist($enabled)", AacpCodec.encodeHearingAssist(enabled))
+        }
+    }
+
+    fun sendHearingAccommodation(packet140: ByteArray) {
+        scope.launch(Dispatchers.IO) {
+            writePacket("HearingAccommodation(0x0053, ${packet140.size}B)", packet140)
+        }
+    }
+
+    private suspend fun performHandshakeSequence(): Boolean {
         val useV8 = when (getHandshakeProfile()) {
             HandshakeProfile.FIRMWARE_9A348_V8 -> true
             HandshakeProfile.LEGACY_V2 -> false
-            HandshakeProfile.AUTO_V8_WITH_V2_FALLBACK -> !handshakeFallbackedToV2
+            HandshakeProfile.AUTO_V8_WITH_V2_FALLBACK -> isAppleVendorIdActive() && !handshakeFallbackedToV2
         }
         if (useV8) {
             writePacket("Handshake(v8/9A348+)", AacpCodec.HANDSHAKE_V8_PACKET)
+            delay(120)
+            writePacket("EnableNotifications(FF FF FF FF)", AacpCodec.ENABLE_NOTIFICATIONS_PACKET)
+            delay(120)
+            writePacket("MagicKeyQuery(0x0030)", AacpCodec.MAGIC_KEY_QUERY_PACKET)
         } else {
-            writePacket("Handshake(v2)", AacpCodec.HANDSHAKE_V2_PACKET)
-            delay(100)
-            writePacket("SetFeatureFlags(0x004D)", AacpCodec.SET_FEATURE_FLAGS_PACKET)
+            sendLegacyV2Sequence()
         }
+        return useV8
+    }
+
+    private suspend fun sendLegacyV2Sequence() {
+        writePacket("Handshake(v2)", AacpCodec.HANDSHAKE_V2_PACKET)
+        delay(100)
+        writePacket("SetFeatureFlags(0x004D)", AacpCodec.SET_FEATURE_FLAGS_PACKET)
         delay(120)
-        writePacket("EnableNotifications(FF FF FE FF)", AacpCodec.ENABLE_NOTIFICATIONS_PACKET)
+        writePacket("EnableNotifications(FF FF FF FF)", AacpCodec.ENABLE_NOTIFICATIONS_PACKET)
         delay(120)
         writePacket("MagicKeyQuery(0x0030)", AacpCodec.MAGIC_KEY_QUERY_PACKET)
     }
@@ -270,7 +322,11 @@ class AacpSessionManager(
         while (sock.isConnected) {
             val read = input.read(buffer)
             if (read <= 0) break
+            rxBytesReceivedInSession += read
             val frames = framer.feed(buffer, read)
+            if (frames.isEmpty()) {
+                onTrace("RX-RAW", "Unframed ($read B)", buffer.copyOfRange(0, read))
+            }
             for (frame in frames) {
                 val event = AacpCodec.decodeNotification(frame)
                 onTrace("RX", event::class.simpleName ?: "Event", frame)

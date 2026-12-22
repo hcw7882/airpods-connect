@@ -30,6 +30,7 @@ import com.hcw7882.airpodsconnect.system.SystemMetadataPublisher
 import com.hcw7882.airpodsconnect.transport.AacpSessionManager
 import com.hcw7882.airpodsconnect.transport.AttOnDemandClient
 import com.hcw7882.airpodsconnect.transport.BleContinuityScanner
+import com.hcw7882.airpodsconnect.transport.OplusConflictDetector
 import com.hcw7882.airpodsconnect.transport.toDetailedString
 import com.hcw7882.airpodsconnect.widget.AirPodsGlanceWidget
 import kotlinx.coroutines.*
@@ -151,6 +152,7 @@ class AirPodsForegroundService : Service(), AirPodsCommandHandler {
             context = this,
             scope = serviceScope,
             getHandshakeProfile = { AirPodsServiceBus.state.value.preferences.handshakeProfile },
+            isAppleVendorIdActive = { OplusConflictDetector.isAppleVendorIdActive() },
             onConnected = { device, ctorIdx ->
                 @SuppressLint("MissingPermission")
                 val name = runCatching { device.name }.getOrNull() ?: "AirPods Pro 2"
@@ -192,6 +194,9 @@ class AirPodsForegroundService : Service(), AirPodsCommandHandler {
             onTrace = { dir, summary, bytes ->
                 AirPodsServiceBus.appendTrace(dir, summary, bytes.toHexString())
             },
+            onSystemTrace = { summary, detail ->
+                AirPodsServiceBus.appendTrace("SYS", summary, detail)
+            },
         )
 
         bleScanner = BleContinuityScanner(
@@ -211,6 +216,7 @@ class AirPodsForegroundService : Service(), AirPodsCommandHandler {
         )
         bleScanner.start()
         autoHandoff.start()
+        syncConnectedAudioProfiles()
         scheduleWidgetRefresh()
     }
 
@@ -503,6 +509,155 @@ class AirPodsForegroundService : Service(), AirPodsCommandHandler {
             AirPodsServiceBus.updateState { it.copy(lastError = detail) }
         }
         return res
+    }
+
+    override suspend fun readLoudSoundReduction(): Result<Boolean> {
+        val device = sessionManager.getActiveDevice()
+            ?: return Result.failure(IllegalStateException("Connect AirPods over AACP first"))
+        val res = attClient.readHandle(device, AttHandle.LOUD_SOUND_REDUCTION).mapCatching { bytes ->
+            HearingAidCodec.decodeLoudSoundReductionAttValue(bytes)
+                ?: error("Unexpected ATT 0x001B payload: ${bytes.toHexString()}")
+        }
+        res.onSuccess { enabled ->
+            AirPodsServiceBus.appendTrace("RX", "ATT Loud Sound Reduction", if (enabled) "01" else "00")
+            AirPodsServiceBus.updateState {
+                it.copy(features = it.features.copy(loudSoundReductionEnabled = enabled))
+            }
+        }.onFailure { err ->
+            val detail = err.toDetailedString()
+            AirPodsServiceBus.appendTrace("SYS", "ATT 0x001B read failed", detail)
+            AirPodsServiceBus.updateState { it.copy(lastError = detail) }
+        }
+        return res
+    }
+
+    override suspend fun setLoudSoundReduction(enabled: Boolean): Result<Unit> {
+        val device = sessionManager.getActiveDevice()
+            ?: return Result.failure(IllegalStateException("Connect AirPods over AACP first"))
+        val payload = HearingAidCodec.encodeLoudSoundReductionAttValue(enabled)
+        val res = attClient.writeHandle(device, AttHandle.LOUD_SOUND_REDUCTION, payload)
+        res.onSuccess {
+            AirPodsServiceBus.appendTrace("TX", "ATT Loud Sound Reduction", payload.toHexString())
+            AirPodsServiceBus.updateState {
+                it.copy(features = it.features.copy(loudSoundReductionEnabled = enabled))
+            }
+        }.onFailure { err ->
+            val detail = err.toDetailedString()
+            AirPodsServiceBus.appendTrace("SYS", "ATT 0x001B write failed", detail)
+            AirPodsServiceBus.updateState { it.copy(lastError = detail) }
+        }
+        return res
+    }
+
+    override suspend fun readTransparencyCustomization(): Result<TransparencyCustomization> {
+        val device = sessionManager.getActiveDevice()
+            ?: return Result.failure(IllegalStateException("Connect AirPods over AACP first"))
+        val res = attClient.readHandle(device, AttHandle.TRANSPARENCY).mapCatching { bytes ->
+            HearingAidCodec.decodeTransparencyAttValue(bytes)
+                ?: error("Unexpected ATT 0x0018 payload (${bytes.size}B)")
+        }
+        res.onSuccess { cfg ->
+            AirPodsServiceBus.appendTrace("RX", "ATT Transparency", "enabled=${cfg.enabled}, amp=${"%.2f".format(cfg.amplification)}")
+            AirPodsServiceBus.updateState {
+                it.copy(features = it.features.copy(transparencyCustomization = cfg))
+            }
+        }.onFailure { err ->
+            val detail = err.toDetailedString()
+            AirPodsServiceBus.appendTrace("SYS", "ATT 0x0018 read failed", detail)
+            AirPodsServiceBus.updateState { it.copy(lastError = detail) }
+        }
+        return res
+    }
+
+    override suspend fun applyTransparencyCustomization(config: TransparencyCustomization): Result<Unit> {
+        val device = sessionManager.getActiveDevice()
+            ?: return Result.failure(IllegalStateException("Connect AirPods over AACP first"))
+        val payload = HearingAidCodec.encodeTransparencyAttValue(config)
+        val res = attClient.writeHandle(device, AttHandle.TRANSPARENCY, payload)
+        res.onSuccess {
+            AirPodsServiceBus.appendTrace("TX", "ATT Transparency (${payload.size}B)", payload.toHexString())
+            AirPodsServiceBus.updateState {
+                it.copy(features = it.features.copy(transparencyCustomization = config))
+            }
+            if (AirPodsServiceBus.state.value.isAacpConnected) {
+                val haCfg = AirPodsServiceBus.state.value.features.hearingAidConfig
+                val pkt140 = HearingAidCodec.encodeHearingAccommodationPacket140(
+                    phoneEnabled = haCfg?.phoneAccommodationEnabled ?: true,
+                    mediaEnabled = haCfg?.mediaAccommodationEnabled ?: true,
+                    leftEq = config.leftEq,
+                    rightEq = config.rightEq,
+                )
+                sessionManager.sendHearingAccommodation(pkt140)
+            }
+        }.onFailure { err ->
+            val detail = err.toDetailedString()
+            AirPodsServiceBus.appendTrace("SYS", "ATT 0x0018 write failed", detail)
+            AirPodsServiceBus.updateState { it.copy(lastError = detail) }
+        }
+        return res
+    }
+
+    override fun setHearingAidEnabled(enabled: Boolean) {
+        val enrolled = AirPodsServiceBus.state.value.features.hearingAidEnrolled || enabled
+        sessionManager.sendHearingAssist(enabled)
+        sessionManager.sendHearingAidControl(enrolled = enrolled, enabled = enabled)
+    }
+
+    override fun setHearingAssistEnabled(enabled: Boolean) {
+        val state = AirPodsServiceBus.state.value
+        val haCfg = state.features.hearingAidConfig
+        sessionManager.sendHearingAssist(enabled)
+        val pkt140 = HearingAidCodec.encodeHearingAccommodationPacket140(
+            phoneEnabled = enabled,
+            mediaEnabled = enabled,
+            leftEq = haCfg?.leftAudiogramDb ?: List(8) { 0f },
+            rightEq = haCfg?.rightAudiogramDb ?: List(8) { 0f },
+        )
+        sessionManager.sendHearingAccommodation(pkt140)
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun syncConnectedAudioProfiles() {
+        val adapter = getSystemService(BluetoothManager::class.java)?.adapter ?: return
+        val listener = object : BluetoothProfile.ServiceListener {
+            override fun onServiceConnected(profile: Int, proxy: BluetoothProfile) {
+                try {
+                    val existingMac = AirPodsServiceBus.state.value.macAddress
+                    val connectedAirPods = runCatching {
+                        proxy.connectedDevices.orEmpty().firstOrNull { dev ->
+                            (existingMac != null && dev.address.equals(existingMac, ignoreCase = true)) ||
+                                dev.name?.contains("AirPods", ignoreCase = true) == true
+                        }
+                    }.getOrNull()
+                    if (connectedAirPods != null) {
+                        AirPodsServiceBus.updateState { cur ->
+                            when (profile) {
+                                BluetoothProfile.A2DP -> cur.copy(
+                                    a2dpConnected = true,
+                                    macAddress = cur.macAddress ?: connectedAirPods.address,
+                                )
+                                BluetoothProfile.HEADSET -> cur.copy(
+                                    hfpConnected = true,
+                                    macAddress = cur.macAddress ?: connectedAirPods.address,
+                                )
+                                else -> cur
+                            }
+                        }
+                        val label = if (profile == BluetoothProfile.A2DP) "A2DP" else "HFP"
+                        AirPodsServiceBus.appendTrace("SYS", "Startup sync: $label connected", connectedAirPods.address)
+                        autoHandoff.onStateOrPrefsChanged()
+                        sessionManager.onAudioProfileConnected(connectedAirPods)
+                        refreshNotificationAndWidget()
+                    }
+                } finally {
+                    runCatching { adapter.closeProfileProxy(profile, proxy) }
+                }
+            }
+
+            override fun onServiceDisconnected(profile: Int) = Unit
+        }
+        runCatching { adapter.getProfileProxy(this, listener, BluetoothProfile.A2DP) }
+        runCatching { adapter.getProfileProxy(this, listener, BluetoothProfile.HEADSET) }
     }
 
     private fun handleAacpEvent(event: AacpEvent) {

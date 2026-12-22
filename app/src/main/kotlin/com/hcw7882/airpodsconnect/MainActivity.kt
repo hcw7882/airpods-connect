@@ -151,9 +151,62 @@ class MainActivity : ComponentActivity() {
                     },
                     onClearTraces = { AirPodsServiceBus.clearTraces() },
                     onCopyDebugTrace = { copyDebugTraceToClipboard(state, traces, diagnostics) },
+                    onCopyCommand = { label, cmd -> copyCommandToClipboard(label, cmd) },
+                    onReadAccessibilityAtt = {
+                        uiScope.launch {
+                            val handler = AirPodsServiceBus.commandHandler
+                            if (handler == null) {
+                                attOutput = "Service not running"
+                                return@launch
+                            }
+                            attOutput = "Reading ATT 0x0018 & 0x001B..."
+                            val transpRes = handler.readTransparencyCustomization()
+                            val loudRes = handler.readLoudSoundReduction()
+                            val parts = mutableListOf<String>()
+                            parts += transpRes.fold(
+                                onSuccess = { "0x0018: OK (enabled=${it.enabled}, amp=${"%.2f".format(it.amplification)})" },
+                                onFailure = { "0x0018: ${it.message}" },
+                            )
+                            parts += loudRes.fold(
+                                onSuccess = { "0x001B: ${if (it) "On" else "Off"}" },
+                                onFailure = { "0x001B: ${it.message}" },
+                            )
+                            attOutput = parts.joinToString(" | ")
+                        }
+                    },
+                    onApplyTransparency = { cfg ->
+                        uiScope.launch {
+                            attOutput = "Writing ATT 0x0018 + 0x0053..."
+                            val res = AirPodsServiceBus.commandHandler?.applyTransparencyCustomization(cfg)
+                                ?: Result.failure(IllegalStateException("Service not running"))
+                            attOutput = res.fold(
+                                onSuccess = { "Transparency & 0x0053 Accommodation applied" },
+                                onFailure = { "ATT 0x0018 write error: ${it.message}" },
+                            )
+                        }
+                    },
+                    onSetLoudSoundReduction = { enabled ->
+                        uiScope.launch {
+                            attOutput = "Writing ATT 0x001B=${if (enabled) "On" else "Off"}..."
+                            val res = AirPodsServiceBus.commandHandler?.setLoudSoundReduction(enabled)
+                                ?: Result.failure(IllegalStateException("Service not running"))
+                            attOutput = res.fold(
+                                onSuccess = { "Loud Sound Reduction confirmed: ${if (enabled) "On" else "Off"}" },
+                                onFailure = { "ATT 0x001B write error: ${it.message}" },
+                            )
+                        }
+                    },
+                    onSetHearingAidEnabled = { AirPodsServiceBus.commandHandler?.setHearingAidEnabled(it) },
+                    onSetHearingAssistEnabled = { AirPodsServiceBus.commandHandler?.setHearingAssistEnabled(it) },
                 )
             }
         }
+    }
+
+    private fun copyCommandToClipboard(label: String, command: String) {
+        val cm = getSystemService(ClipboardManager::class.java)
+        cm?.setPrimaryClip(ClipData.newPlainText(label, command))
+        Toast.makeText(this, "$label copied to clipboard", Toast.LENGTH_SHORT).show()
     }
 
     private fun copyDebugTraceToClipboard(
@@ -166,7 +219,10 @@ class MainActivity : ComponentActivity() {
             "${info.versionName ?: "unknown"} (${info.longVersionCode})"
         }.getOrDefault("unknown")
         val deviceSummary = "${Build.MANUFACTURER} ${Build.MODEL} / Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})"
-        val vendorIdSummary = "installed=${diagnostics.vendorIdHelperInstalled}, toggleActive=${diagnostics.vendorIdToggleActive}"
+        val vendorIdSummary = "vendorIdProp=${diagnostics.bluetoothVendorId ?: "unset"}, " +
+            "apple004C=${diagnostics.appleVendorIdActive}, " +
+            "flag=${diagnostics.vendorIdToggleActive}, " +
+            "legacyHelper=${diagnostics.vendorIdHelperInstalled}"
         val summary = DebugTraceFormatter.formatDiagnosticSummary(
             appVersion = appVersion,
             deviceSummary = deviceSummary,
@@ -267,6 +323,12 @@ private fun AirPodsDashboardScreen(
     onReadAtt: (AttHandle) -> Unit,
     onClearTraces: () -> Unit,
     onCopyDebugTrace: () -> Unit,
+    onCopyCommand: (label: String, command: String) -> Unit,
+    onReadAccessibilityAtt: () -> Unit,
+    onApplyTransparency: (TransparencyCustomization) -> Unit,
+    onSetLoudSoundReduction: (Boolean) -> Unit,
+    onSetHearingAidEnabled: (Boolean) -> Unit,
+    onSetHearingAssistEnabled: (Boolean) -> Unit,
 ) {
     Surface(modifier = Modifier.fillMaxSize()) {
         Column(
@@ -504,19 +566,171 @@ private fun AirPodsDashboardScreen(
                     }
 
                     HorizontalDivider()
-                    Text("True 2-Device Multipoint (VendorID 0x004C)", style = MaterialTheme.typography.titleSmall)
+                    Text("True 2-Device Multipoint (VendorID 0x004C · KSU resetprop)", style = MaterialTheme.typography.titleSmall)
+                    val vendorLabel = when {
+                        diagnostics.appleVendorIdActive -> "0x004C Active (${diagnostics.bluetoothVendorId ?: "flag"})"
+                        !diagnostics.bluetoothVendorId.isNullOrBlank() -> "${diagnostics.bluetoothVendorId} Stock"
+                        else -> "0x001D Stock (default)"
+                    }
                     Text(
-                        "Helper APK: ${if (diagnostics.vendorIdHelperInstalled) "Installed" else "Not installed"} · " +
-                            "Runtime Flag: ${if (diagnostics.vendorIdToggleActive) "Enabled" else "Off"}",
+                        "bluetooth.device_id.vendor_id: $vendorLabel · " +
+                            "KSU priv-app: ${if (diagnostics.hasBluetoothPrivileged) "Granted" else "Not granted"} · " +
+                            "Flag: ${if (diagnostics.vendorIdToggleActive) "On" else "Off"}",
                         style = MaterialTheme.typography.bodySmall,
+                        color = if (diagnostics.appleVendorIdActive) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.onSurface
+                        },
+                    )
+                    if (diagnostics.vendorIdToggleActive && !diagnostics.appleVendorIdActive) {
+                        Text(
+                            "Flag file exists — reboot once so KernelSU Next post-fs-data.sh applies resetprop.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.tertiary,
+                        )
+                    }
+                    Text(
+                        OplusConflictDetector.ENABLE_SPOOF_CMD,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontFamily = FontFamily.Monospace,
                     )
                     Text(
-                        "Setup: Install the isolated :xposed-vendorid APK, enable its LSPosed scope for com.android.bluetooth, " +
-                            "disable KernelSU Unmount Modules for com.android.bluetooth, create ${OplusConflictDetector.VENDOR_ID_TOGGLE_FLAG}, " +
-                            "then re-pair AirPods. Caveat: AirPods firmware 9A348+ may drop Apple-VendorID hosts at ~40s until Phase 2 btsnoop calibration completes.",
+                        OplusConflictDetector.DISABLE_SPOOF_CMD,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontFamily = FontFamily.Monospace,
+                    )
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            onClick = { onCopyCommand("Enable 0x004C", OplusConflictDetector.ENABLE_SPOOF_CMD) },
+                            modifier = Modifier.weight(1f),
+                        ) { Text("Copy Enable", maxLines = 1) }
+                        OutlinedButton(
+                            onClick = { onCopyCommand("Disable 0x004C", OplusConflictDetector.DISABLE_SPOOF_CMD) },
+                            modifier = Modifier.weight(1f),
+                        ) { Text("Copy Disable", maxLines = 1) }
+                    }
+                    Text(
+                        "ColorOS 17 reads bluetooth.device_id.* natively via :ksu-systemapp resetprop (no LSPosed needed). " +
+                            "Isolated :xposed-vendorid (${if (diagnostics.vendorIdHelperInstalled) "installed" else "not installed"}) is optional legacy fallback only for non-OPlus ROMs.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.outline,
                     )
+                }
+            }
+
+            // Hearing & Transparency (ATT 0x001f + AACP 0x0053)
+            HorizontalDivider()
+            ElevatedCard(Modifier.fillMaxWidth()) {
+                val curTransp = state.features.transparencyCustomization
+                var transpEnabled by remember(curTransp?.enabled) { mutableStateOf(curTransp?.enabled ?: true) }
+                var convoBoost by remember(curTransp?.conversationBoost) { mutableStateOf(curTransp?.conversationBoost ?: false) }
+                var ampSlider by remember(curTransp?.amplification) { mutableFloatStateOf(curTransp?.amplification ?: 0.5f) }
+                var balSlider by remember(curTransp?.balance) { mutableFloatStateOf(curTransp?.balance ?: 0.0f) }
+                var toneSliderTransp by remember(curTransp?.tone) { mutableFloatStateOf(curTransp?.tone ?: 0.5f) }
+                var anrSlider by remember(curTransp?.ambientNoiseReduction) { mutableFloatStateOf(curTransp?.ambientNoiseReduction ?: 0.0f) }
+
+                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("Hearing & Transparency (ATT 0x001f)", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+                        TextButton(
+                            onClick = onReadAccessibilityAtt,
+                            enabled = state.isAacpConnected,
+                        ) { Text("Read ATT") }
+                    }
+                    if (!diagnostics.appleVendorIdActive) {
+                        Text(
+                            "Requires VendorID 0x004C — Current: ${diagnostics.bluetoothVendorId ?: "0x001D"} Stock",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.tertiary,
+                        )
+                    }
+                    FeatureToggle("Customized Transparency (0x0018)", transpEnabled, state.isAacpConnected) {
+                        transpEnabled = it
+                    }
+                    FeatureToggle("Conversation Boost (00 00 80 3F)", convoBoost, state.isAacpConnected) {
+                        convoBoost = it
+                    }
+                    Column {
+                        Text("Amplification: ${"%.0f".format(ampSlider * 50f)}%", style = MaterialTheme.typography.bodySmall)
+                        Slider(
+                            value = ampSlider,
+                            onValueChange = { ampSlider = it },
+                            valueRange = 0f..2f,
+                            enabled = state.isAacpConnected,
+                        )
+                    }
+                    Column {
+                        Text("Balance (L ↔ R): ${"%.2f".format(balSlider)}", style = MaterialTheme.typography.bodySmall)
+                        Slider(
+                            value = balSlider,
+                            onValueChange = { balSlider = it },
+                            valueRange = -1f..1f,
+                            enabled = state.isAacpConnected,
+                        )
+                    }
+                    Column {
+                        Text("Tone (Darker ↔ Brighter): ${"%.2f".format(toneSliderTransp)}", style = MaterialTheme.typography.bodySmall)
+                        Slider(
+                            value = toneSliderTransp,
+                            onValueChange = { toneSliderTransp = it },
+                            valueRange = 0f..2f,
+                            enabled = state.isAacpConnected,
+                        )
+                    }
+                    Column {
+                        Text("Ambient Noise Reduction: ${"%.0f".format(anrSlider * 100f)}%", style = MaterialTheme.typography.bodySmall)
+                        Slider(
+                            value = anrSlider,
+                            onValueChange = { anrSlider = it },
+                            valueRange = 0f..1f,
+                            enabled = state.isAacpConnected,
+                        )
+                    }
+                    FilledTonalButton(
+                        onClick = {
+                            onApplyTransparency(
+                                TransparencyCustomization.fromSliders(
+                                    enabled = transpEnabled,
+                                    amplification = ampSlider,
+                                    balance = balSlider,
+                                    tone = toneSliderTransp,
+                                    conversationBoost = convoBoost,
+                                    ambientNoiseReduction = anrSlider,
+                                    leftEq = curTransp?.leftEq ?: List(8) { 0f },
+                                    rightEq = curTransp?.rightEq ?: List(8) { 0f },
+                                    ownVoiceAmplification = curTransp?.ownVoiceAmplification,
+                                )
+                            )
+                        },
+                        enabled = state.isAacpConnected,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("Apply Transparency (ATT 0x0018 + 0x0053)")
+                    }
+                    HorizontalDivider()
+                    FeatureToggle(
+                        "Loud Sound Reduction (ATT 0x001B)",
+                        state.features.loudSoundReductionEnabled ?: false,
+                        state.isAacpConnected,
+                    ) { onSetLoudSoundReduction(it) }
+                    FeatureToggle(
+                        "Hearing Aid (0x2C · Confirmed)",
+                        state.features.hearingAidEnabled,
+                        state.isAacpConnected,
+                    ) { onSetHearingAidEnabled(it) }
+                    FeatureToggle(
+                        "Media Assist / Hearing Assist (0x33)",
+                        state.features.hearingAssistEnabled,
+                        state.isAacpConnected,
+                    ) { onSetHearingAssistEnabled(it) }
+                    attOutput?.let {
+                        Text(it, style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
+                    }
                 }
             }
 

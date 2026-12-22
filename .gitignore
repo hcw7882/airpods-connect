@@ -10,6 +10,9 @@ local.properties
 *.class
 *.keystore
 *.jks
+*.p12
+*.pk8
+keystore.properties
 *.zip
 
 # IDE

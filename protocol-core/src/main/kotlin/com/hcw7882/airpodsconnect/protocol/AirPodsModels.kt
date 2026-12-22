@@ -153,6 +153,78 @@ data class EarState(
     val bothInEar: Boolean get() = inEarCount == 2
 }
 
+data class HearingAidConfig(
+    val leftAudiogramDb: List<Float> = List(8) { 0f },
+    val rightAudiogramDb: List<Float> = List(8) { 0f },
+    val amplification: Float = 0f,
+    val balance: Float = 0f,
+    val tone: Float = 0f,
+    val conversationBoost: Boolean = false,
+    val ambientNoiseReduction: Float = 0f,
+    val ownVoiceAmplification: Float = 0.5f,
+    val phoneAccommodationEnabled: Boolean = true,
+    val mediaAccommodationEnabled: Boolean = true,
+) {
+    val leftAmplification: Float get() = amplification - balance * 0.5f
+    val rightAmplification: Float get() = amplification + balance * 0.5f
+}
+
+data class TransparencyCustomization(
+    val enabled: Boolean = true,
+    val leftEq: List<Float> = List(8) { 0f },
+    val rightEq: List<Float> = List(8) { 0f },
+    val leftAmplification: Float = 0.5f,
+    val rightAmplification: Float = 0.5f,
+    val leftTone: Float = 0.5f,
+    val rightTone: Float = 0.5f,
+    val leftConversationBoost: Boolean = false,
+    val rightConversationBoost: Boolean = false,
+    val leftAmbientNoiseReduction: Float = 0.0f,
+    val rightAmbientNoiseReduction: Float = 0.0f,
+    val ownVoiceAmplification: Float? = null,
+) {
+    val amplification: Float get() = ((leftAmplification + rightAmplification) * 0.5f).coerceIn(0f, 2f)
+    val balance: Float get() = (rightAmplification - leftAmplification).coerceIn(-1f, 1f)
+    val tone: Float get() = ((leftTone + rightTone) * 0.5f).coerceIn(0f, 2f)
+    val conversationBoost: Boolean get() = leftConversationBoost || rightConversationBoost
+    val ambientNoiseReduction: Float get() = ((leftAmbientNoiseReduction + rightAmbientNoiseReduction) * 0.5f).coerceIn(0f, 1f)
+
+    companion object {
+        fun fromSliders(
+            enabled: Boolean,
+            amplification: Float,
+            balance: Float,
+            tone: Float,
+            conversationBoost: Boolean,
+            ambientNoiseReduction: Float,
+            leftEq: List<Float> = List(8) { 0f },
+            rightEq: List<Float> = leftEq,
+            ownVoiceAmplification: Float? = null,
+        ): TransparencyCustomization {
+            val clampedAmp = amplification.coerceIn(0f, 2f)
+            val clampedBal = balance.coerceIn(-1f, 1f)
+            val clampedTone = tone.coerceIn(0f, 2f)
+            val clampedAnr = ambientNoiseReduction.coerceIn(0f, 1f)
+            val leftAmp = (clampedAmp - clampedBal * 0.5f).coerceIn(0f, 2f)
+            val rightAmp = (clampedAmp + clampedBal * 0.5f).coerceIn(0f, 2f)
+            return TransparencyCustomization(
+                enabled = enabled,
+                leftEq = leftEq.take(8).let { if (it.size == 8) it else it + List(8 - it.size) { 0f } },
+                rightEq = rightEq.take(8).let { if (it.size == 8) it else it + List(8 - it.size) { 0f } },
+                leftAmplification = leftAmp,
+                rightAmplification = rightAmp,
+                leftTone = clampedTone,
+                rightTone = clampedTone,
+                leftConversationBoost = conversationBoost,
+                rightConversationBoost = conversationBoost,
+                leftAmbientNoiseReduction = clampedAnr,
+                rightAmbientNoiseReduction = clampedAnr,
+                ownVoiceAmplification = ownVoiceAmplification,
+            )
+        }
+    }
+}
+
 data class FeatureSettings(
     val allowOffOption: Boolean = false,
     val conversationalAwareness: Boolean = false,
@@ -172,6 +244,13 @@ data class FeatureSettings(
     val holdDuration: HoldDuration = HoldDuration.DEFAULT,
     val volumeSwipeSpeed: VolumeSwipeSpeed = VolumeSwipeSpeed.DEFAULT,
     val callControlMode: CallControlMode = CallControlMode.MUTE_ONCE_END_TWICE,
+    val hearingAidEnrolled: Boolean = false,
+    val hearingAidEnabled: Boolean = false,
+    val hearingAssistEnabled: Boolean = false,
+    val hpsGainSwipeEnabled: Boolean = false,
+    val loudSoundReductionEnabled: Boolean? = null,
+    val transparencyCustomization: TransparencyCustomization? = null,
+    val hearingAidConfig: HearingAidConfig? = null,
 )
 
 data class AppPreferences(
@@ -236,7 +315,15 @@ data class AirPodsState(
 }
 
 sealed interface AacpEvent {
-    data class BatteryReport(val battery: BatteryState) : AacpEvent
+    data class BatteryReport(
+        val battery: BatteryState,
+        val leftPresent: Boolean = battery.leftPercent != null,
+        val rightPresent: Boolean = battery.rightPercent != null,
+        val casePresent: Boolean = battery.casePercent != null,
+        val leftDisconnected: Boolean = false,
+        val rightDisconnected: Boolean = false,
+        val caseDisconnected: Boolean = false,
+    ) : AacpEvent
     data class EarDetectionReport(val primary: EarPlacement, val secondary: EarPlacement) : AacpEvent
     data class ControlStateChanged(val commandId: Byte, val data1: Byte, val data2: Byte) : AacpEvent
     data class ConversationalSpeechChanged(val speaking: Boolean) : AacpEvent
@@ -249,9 +336,24 @@ sealed interface AacpEvent {
         val activeDeviceCount: Int,
         val deviceMacs: List<String>,
     ) : AacpEvent
+    data class HearingAccommodationReceived(
+        val phoneEnabled: Boolean,
+        val mediaEnabled: Boolean,
+        val leftEq: List<Float>,
+        val rightEq: List<Float>,
+    ) : AacpEvent
     data class KeysReceived(val keys: AirPodsKeys) : AacpEvent
     data class DeviceInfoReceived(val model: String?, val firmware: String?) : AacpEvent
     data class Unknown(val opcode: Int, val raw: ByteArray) : AacpEvent
+}
+
+fun isAppleVendorIdValue(raw: String?): Boolean {
+    val normalized = raw?.trim()?.uppercase() ?: return false
+    return normalized == "0X004C" ||
+        normalized == "0X4C" ||
+        normalized == "004C" ||
+        normalized == "4C" ||
+        normalized == "76"
 }
 
 fun ByteArray.toHexString(): String = joinToString(" ") { "%02X".format(it.toInt() and 0xFF) }
