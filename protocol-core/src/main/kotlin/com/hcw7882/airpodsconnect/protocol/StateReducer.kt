@@ -4,7 +4,7 @@ package com.hcw7882.airpodsconnect.protocol
  * Pure confirmation-driven reducer (invariant: UI never mutates feature state optimistically on write).
  */
 object StateReducer {
-    fun reduce(current: AirPodsState, event: AacpEvent): AirPodsState = when (event) {
+    fun reduce(current: AirPodsState, event: AacpEvent, localHostMac: String? = null): AirPodsState = when (event) {
         is AacpEvent.BatteryReport -> current.copy(
             battery = current.battery.copy(
                 leftPercent = event.battery.leftPercent ?: current.battery.leftPercent,
@@ -36,6 +36,36 @@ object StateReducer {
 
         is AacpEvent.ConversationalSpeechChanged -> current.copy(speechDetected = event.speaking)
 
+        is AacpEvent.AudioOwnershipChanged -> {
+            val owned = if (localHostMac != null && event.activeSourceMac != null) {
+                event.activeSourceMac.equals(localHostMac, ignoreCase = true)
+            } else {
+                event.ownedByThisDevice
+            }
+            current.copy(
+                multipointState = if (owned) MultipointState.THIS_DEVICE_ACTIVE else MultipointState.OTHER_DEVICE_ACTIVE,
+                activeAudioOwnerMac = event.activeSourceMac ?: current.activeAudioOwnerMac,
+            )
+        }
+
+        is AacpEvent.ConnectedDevicesChanged -> {
+            val nextMultipoint = when {
+                event.activeDeviceCount <= 1 && current.multipointState != MultipointState.OTHER_DEVICE_ACTIVE ->
+                    MultipointState.SINGLE_DEVICE
+                event.activeDeviceCount >= 2 && current.multipointState == MultipointState.SINGLE_DEVICE ->
+                    if (current.a2dpConnected || current.hfpConnected) {
+                        MultipointState.THIS_DEVICE_ACTIVE
+                    } else {
+                        MultipointState.OTHER_DEVICE_ACTIVE
+                    }
+                else -> current.multipointState
+            }
+            current.copy(
+                connectedPeerCount = event.activeDeviceCount,
+                multipointState = nextMultipoint,
+            )
+        }
+
         is AacpEvent.KeysReceived -> current.copy(hasStoredKeys = true)
 
         is AacpEvent.DeviceInfoReceived -> current.copy(
@@ -52,6 +82,14 @@ object StateReducer {
                 val mode = ListeningMode.fromWire(ev.data1) ?: current.listeningMode
                 current.copy(listeningMode = mode)
             }
+            AacpCodec.CMD_OWNS_CONNECTION,
+            AacpCodec.CMD_AUDIO_ROUTING_04,
+            AacpCodec.CMD_AUDIO_ROUTING_14 -> when (ev.data1) {
+                0x01.toByte() -> current.copy(multipointState = MultipointState.THIS_DEVICE_ACTIVE)
+                0x00.toByte(), 0x02.toByte() -> current.copy(multipointState = MultipointState.OTHER_DEVICE_ACTIVE)
+                else -> current
+            }
+            AacpCodec.CMD_CONNECT_AUTO -> current
             AacpCodec.CMD_ALLOW_OFF_OPTION -> current.copy(
                 features = current.features.copy(allowOffOption = enabled)
             )

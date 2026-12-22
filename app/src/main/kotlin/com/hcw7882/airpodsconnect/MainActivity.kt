@@ -17,6 +17,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import com.hcw7882.airpodsconnect.overlay.FastPairBannerNotifier
 import com.hcw7882.airpodsconnect.protocol.*
 import com.hcw7882.airpodsconnect.service.AirPodsForegroundService
 import com.hcw7882.airpodsconnect.service.AirPodsServiceBus
@@ -64,6 +67,19 @@ class MainActivity : ComponentActivity() {
                 var showRenameDialog by remember { mutableStateOf(false) }
                 val uiScope = rememberCoroutineScope()
 
+                // Auto-refresh permission/overlay/battery diagnostics when returning from Android Settings
+                DisposableEffect(this) {
+                    val observer = LifecycleEventObserver { _, event ->
+                        if (event == Lifecycle.Event.ON_RESUME) {
+                            diagnostics = OplusConflictDetector.inspect(this@MainActivity)
+                        }
+                    }
+                    this@MainActivity.lifecycle.addObserver(observer)
+                    onDispose {
+                        this@MainActivity.lifecycle.removeObserver(observer)
+                    }
+                }
+
                 if (showRenameDialog) {
                     RenameAirPodsDialog(
                         currentName = state.deviceName,
@@ -85,6 +101,7 @@ class MainActivity : ComponentActivity() {
                     onOpenOverlaySettings = { openOverlayPermissionSettings() },
                     onStartOrConnect = { AirPodsForegroundService.startAndConnect(this) },
                     onReleaseAcl = { AirPodsServiceBus.commandHandler?.disconnectAndReleaseAcl() },
+                    onTakeBackAudio = { AirPodsServiceBus.commandHandler?.takeBackAudio() },
                     onOpenRenameDialog = { showRenameDialog = true },
                     onSelectMode = { AirPodsServiceBus.commandHandler?.setListeningMode(it) },
                     onToggleFeature = { cmd, enabled -> AirPodsServiceBus.commandHandler?.setFeatureToggle(cmd, enabled) },
@@ -108,7 +125,14 @@ class MainActivity : ComponentActivity() {
                         AirPodsServiceBus.updateState { it.copy(preferences = updated) }
                         AirPodsServiceBus.commandHandler?.updatePreferences(updated)
                     },
-                    onPreviewPopup = { AirPodsServiceBus.commandHandler?.previewPopup(it) },
+                    onPreviewPopup = { style ->
+                        if (style == PopupStyle.FAST_PAIR_BANNER) {
+                            AirPodsServiceBus.commandHandler?.previewPopup(style)
+                                ?: FastPairBannerNotifier.show(this, state, isPreview = true)
+                        } else {
+                            AirPodsServiceBus.commandHandler?.previewPopup(style)
+                        }
+                    },
                     onReadAtt = { handle ->
                         uiScope.launch {
                             attOutput = "Reading ${handle.label} (0x${handle.handle.toString(16)})..."
@@ -192,6 +216,7 @@ private fun AirPodsDashboardScreen(
     onOpenOverlaySettings: () -> Unit,
     onStartOrConnect: () -> Unit,
     onReleaseAcl: () -> Unit,
+    onTakeBackAudio: () -> Unit,
     onOpenRenameDialog: () -> Unit,
     onSelectMode: (ListeningMode) -> Unit,
     onToggleFeature: (Byte, Boolean) -> Unit,
@@ -279,7 +304,8 @@ private fun AirPodsDashboardScreen(
                 }
             }
 
-            if (!diagnostics.canDrawOverlays) {
+            // Show overlay banner only when the selected pop-up style actually requires SYSTEM_ALERT_WINDOW
+            if (!diagnostics.canDrawOverlays && state.preferences.popupStyle.requiresOverlayPermission) {
                 ElevatedCard {
                     Row(
                         modifier = Modifier.fillMaxWidth().padding(12.dp),
@@ -312,37 +338,37 @@ private fun AirPodsDashboardScreen(
                 BatteryCard("Case", state.battery.casePercent, state.battery.caseCharging, if (state.lidOpen) "Open" else "Closed", Modifier.weight(1f))
             }
 
-            // Noise Control
+            // Noise Control (2x2 grid prevents truncation on OnePlus 15)
             Text("Noise Control", style = MaterialTheme.typography.titleMedium)
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                ListeningMode.entries.forEach { mode ->
-                    FilterChip(
-                        selected = state.listeningMode == mode,
-                        onClick = { onSelectMode(mode) },
-                        enabled = state.isAacpConnected,
-                        label = { Text(mode.label, maxLines = 1) },
-                        modifier = Modifier.weight(1f),
-                    )
-                }
+            ChipGrid2x2(
+                items = ListeningMode.entries,
+                selected = { state.listeningMode == it },
+                enabled = state.isAacpConnected,
+                label = { it.label },
+                onClick = onSelectMode,
+            )
+            if (!state.isAacpConnected) {
+                Text(
+                    "Controls unlock automatically once AACP 0x1001 connects.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.outline,
+                )
             }
 
             // Stem Press-and-Hold Cycle Mask (0x1A)
             Text("Stem Cycle Modes (0x1A)", style = MaterialTheme.typography.titleSmall)
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                ListeningMode.entries.forEach { mode ->
-                    val included = (state.features.listeningModeCycleMask and mode.cycleBit) != 0
-                    FilterChip(
-                        selected = included,
-                        onClick = { onCycleMaskToggle(mode.cycleBit) },
-                        enabled = state.isAacpConnected,
-                        label = { Text(mode.label, maxLines = 1) },
-                        modifier = Modifier.weight(1f),
-                    )
-                }
-            }
+            ChipGrid2x2(
+                items = ListeningMode.entries,
+                selected = { (state.features.listeningModeCycleMask and it.cycleBit) != 0 },
+                enabled = state.isAacpConnected,
+                label = { it.label },
+                onClick = { onCycleMaskToggle(it.cycleBit) },
+            )
 
             // Pop-Up Overlay & Smart Alerts Preferences
             HorizontalDivider()
+            val previewEnabled = state.preferences.popupStyle == PopupStyle.FAST_PAIR_BANNER ||
+                (state.preferences.popupStyle.requiresOverlayPermission && diagnostics.canDrawOverlays && state.serviceRunning)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -351,18 +377,22 @@ private fun AirPodsDashboardScreen(
                 Text("Pop-Up Window & Alerts", style = MaterialTheme.typography.titleMedium)
                 TextButton(
                     onClick = { onPreviewPopup(state.preferences.popupStyle) },
-                    enabled = diagnostics.canDrawOverlays && state.preferences.popupStyle != PopupStyle.OFF && state.serviceRunning,
+                    enabled = previewEnabled,
                 ) { Text("Preview") }
             }
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                PopupStyle.entries.forEach { style ->
-                    FilterChip(
-                        selected = state.preferences.popupStyle == style,
-                        onClick = { onUpdatePreferences(state.preferences.copy(popupStyle = style)) },
-                        label = { Text(style.label.split(" ").first(), maxLines = 1) },
-                        modifier = Modifier.weight(1f),
-                    )
-                }
+            ChipGrid2x2(
+                items = PopupStyle.entries,
+                selected = { state.preferences.popupStyle == it },
+                enabled = true,
+                label = { it.label },
+                onClick = { onUpdatePreferences(state.preferences.copy(popupStyle = it)) },
+            )
+            if (state.preferences.popupStyle == PopupStyle.FAST_PAIR_BANNER) {
+                Text(
+                    "Uses a silent auto-dismissing heads-up banner (~4.5s) — no Display Over Other Apps permission needed.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.outline,
+                )
             }
             FeatureToggle(
                 "Suppress Pop-Up When Screen Is Off",
@@ -374,6 +404,87 @@ private fun AirPodsDashboardScreen(
                 state.preferences.batteryAlertsEnabled,
                 enabled = true,
             ) { onUpdatePreferences(state.preferences.copy(batteryAlertsEnabled = it)) }
+
+            // Multipoint & Seamless Switching Card
+            HorizontalDivider()
+            ElevatedCard(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text("Multipoint & Seamless Switching", style = MaterialTheme.typography.titleMedium)
+                            Text(
+                                "${state.multipointState.label} · ${state.connectedPeerCount} peer(s)",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (state.multipointState == MultipointState.OTHER_DEVICE_ACTIVE) {
+                                    MaterialTheme.colorScheme.tertiary
+                                } else {
+                                    MaterialTheme.colorScheme.outline
+                                },
+                            )
+                        }
+                        if (state.multipointState == MultipointState.OTHER_DEVICE_ACTIVE || state.connectedPeerCount >= 2) {
+                            FilledTonalButton(
+                                onClick = onTakeBackAudio,
+                                enabled = state.serviceRunning,
+                            ) { Text("Take Back") }
+                        }
+                    }
+
+                    HorizontalDivider()
+                    Text("Software Auto-Handoff (No 0x004C Spoofing)", style = MaterialTheme.typography.titleSmall)
+                    FeatureToggle(
+                        "Auto-Pull on Media Play / Call",
+                        state.preferences.autoHandoffPullOnPlay,
+                        enabled = true,
+                    ) { onUpdatePreferences(state.preferences.copy(autoHandoffPullOnPlay = it)) }
+
+                    Text("Idle Hand-Back Timeout", style = MaterialTheme.typography.labelLarge)
+                    ChipGrid2x2(
+                        items = IdleHandBackTimeout.entries,
+                        selected = { state.preferences.idleHandBackTimeout == it },
+                        enabled = true,
+                        label = { it.label },
+                        onClick = { onUpdatePreferences(state.preferences.copy(idleHandBackTimeout = it)) },
+                    )
+
+                    val privStatus = if (diagnostics.hasBluetoothPrivileged) {
+                        "BLUETOOTH_PRIVILEGED: Granted (silent A2DP/HFP pull ready)"
+                    } else {
+                        "BLUETOOTH_PRIVILEGED: Not granted (install :ksu-systemapp for silent A2DP pull/release)"
+                    }
+                    Text(
+                        privStatus,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.outline,
+                    )
+                    state.handoffStatus?.let { status ->
+                        Text(
+                            "Last handoff: $status",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    }
+
+                    HorizontalDivider()
+                    Text("True 2-Device Multipoint (VendorID 0x004C)", style = MaterialTheme.typography.titleSmall)
+                    Text(
+                        "Helper APK: ${if (diagnostics.vendorIdHelperInstalled) "Installed" else "Not installed"} · " +
+                            "Runtime Flag: ${if (diagnostics.vendorIdToggleActive) "Enabled" else "Off"}",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    Text(
+                        "Setup: Install the isolated :xposed-vendorid APK, enable its LSPosed scope for com.android.bluetooth, " +
+                            "disable KernelSU Unmount Modules for com.android.bluetooth, create ${OplusConflictDetector.VENDOR_ID_TOGGLE_FLAG}, " +
+                            "then re-pair AirPods. Caveat: AirPods firmware 9A348+ may drop Apple-VendorID hosts at ~40s until Phase 2 btsnoop calibration completes.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.outline,
+                    )
+                }
+            }
 
             // AirPods Pro 2 Controls (Confirmation-Driven)
             HorizontalDivider()
@@ -600,6 +711,37 @@ private fun AirPodsDashboardScreen(
 
             state.lastError?.let { err ->
                 Text("Last Error: $err", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+            }
+        }
+    }
+}
+
+@Composable
+private fun <T> ChipGrid2x2(
+    items: List<T>,
+    selected: (T) -> Boolean,
+    enabled: Boolean,
+    label: (T) -> String,
+    onClick: (T) -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        items.chunked(2).forEach { rowItems ->
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                rowItems.forEach { item ->
+                    FilterChip(
+                        selected = selected(item),
+                        onClick = { onClick(item) },
+                        enabled = enabled,
+                        label = { Text(label(item), maxLines = 1) },
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                if (rowItems.size == 1) {
+                    Spacer(Modifier.weight(1f))
+                }
             }
         }
     }

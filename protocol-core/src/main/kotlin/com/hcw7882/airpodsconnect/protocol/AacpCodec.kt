@@ -19,24 +19,34 @@ object AacpCodec {
     const val OPCODE_BATTERY: Int = 0x0004
     const val OPCODE_EAR_DETECTION: Int = 0x0006
     const val OPCODE_CONTROL: Int = 0x0009
+    const val OPCODE_AUDIO_SOURCE_REQ: Int = 0x000D
+    const val OPCODE_AUDIO_SOURCE_RESP: Int = 0x000E
     const val OPCODE_ENABLE_NOTIFICATIONS: Int = 0x000F
     const val OPCODE_RENAME: Int = 0x001A
     const val OPCODE_DEVICE_INFO: Int = 0x001D
+    const val OPCODE_CONNECTED_DEVICES_REQ: Int = 0x002D
+    const val OPCODE_CONNECTED_DEVICES: Int = 0x002E
     const val OPCODE_MAGIC_KEYS_REQ: Int = 0x0030
     const val OPCODE_MAGIC_KEYS_RESP: Int = 0x0031
+    const val OPCODE_AUDIO_ROUTING_33: Int = 0x0033
+    const val OPCODE_AUDIO_ROUTING_34: Int = 0x0034
     const val OPCODE_CONVERSATION_SPEECH: Int = 0x004B
     const val OPCODE_SET_FEATURE_FLAGS: Int = 0x004D
 
     // Control command IDs (opcode 0x0009)
     const val CMD_MIC_MODE: Byte = 0x01
+    const val CMD_AUDIO_ROUTING_04: Byte = 0x04
+    const val CMD_OWNS_CONNECTION: Byte = 0x06
     const val CMD_EAR_DETECTION: Byte = 0x0A
     const val CMD_LISTENING_MODE: Byte = 0x0D
+    const val CMD_AUDIO_ROUTING_14: Byte = 0x14
     const val CMD_CLICK_HOLD_MODE: Byte = 0x16
     const val CMD_PRESS_SPEED: Byte = 0x17
     const val CMD_HOLD_DURATION: Byte = 0x18
     const val CMD_LISTENING_MODE_CYCLE_MASK: Byte = 0x1A
     const val CMD_ONE_BUD_ANC: Byte = 0x1B
     const val CMD_CHIME_VOLUME: Byte = 0x1F
+    const val CMD_CONNECT_AUTO: Byte = 0x20
     const val CMD_VOLUME_SWIPE_SPEED: Byte = 0x23
     const val CMD_CALL_CONTROLS: Byte = 0x24
     const val CMD_VOLUME_SWIPE: Byte = 0x25
@@ -120,6 +130,10 @@ object AacpCodec {
     fun encodeCallControlMode(mode: CallControlMode): ByteArray =
         encodeControlCommand(CMD_CALL_CONTROLS, mode.wireValue)
 
+    /** Requests audio ownership back over AACP (0x0009 cmd 0x06 = 0x01). */
+    fun encodeClaimAudio(): ByteArray =
+        encodeControlCommand(CMD_OWNS_CONNECTION, 0x01)
+
     fun encodeRename(newName: String): ByteArray {
         val utf8 = newName.trim().take(32).toByteArray(Charsets.UTF_8)
         val out = ByteArray(9 + utf8.size)
@@ -146,12 +160,61 @@ object AacpCodec {
                     AacpEvent.Unknown(opcode, frame.copyOf())
                 }
             }
+            OPCODE_AUDIO_SOURCE_RESP -> decodeAudioSource(frame)
+            OPCODE_CONNECTED_DEVICES -> decodeConnectedDevices(frame)
+            OPCODE_AUDIO_ROUTING_33, OPCODE_AUDIO_ROUTING_34 -> decodeAudioRoutingFlag(opcode, frame)
             OPCODE_CONVERSATION_SPEECH -> decodeConversationalSpeech(frame)
             OPCODE_MAGIC_KEYS_RESP -> decodeMagicKeys(frame)
             OPCODE_DEVICE_INFO -> decodeDeviceInfo(frame)
             else -> AacpEvent.Unknown(opcode, frame.copyOf())
         }
     }
+
+    private fun decodeAudioSource(frame: ByteArray): AacpEvent {
+        if (frame.size < 13) return AacpEvent.Unknown(OPCODE_AUDIO_SOURCE_RESP, frame.copyOf())
+        val mac = formatMac(frame, 6)
+        val sourceType = frame[12].toInt() and 0xFF
+        return AacpEvent.AudioOwnershipChanged(
+            ownedByThisDevice = (sourceType == 0),
+            activeSourceMac = mac,
+            sourceType = sourceType,
+        )
+    }
+
+    private fun decodeConnectedDevices(frame: ByteArray): AacpEvent {
+        val countOffset = when {
+            frame.size >= 8 && (frame[7].toInt() and 0xFF).let { c -> c in 0..8 && frame.size == 8 + c * 8 } -> 7
+            frame.size >= 7 && (frame[6].toInt() and 0xFF).let { c -> c in 0..8 && frame.size == 7 + c * 8 } -> 6
+            else -> return AacpEvent.Unknown(OPCODE_CONNECTED_DEVICES, frame.copyOf())
+        }
+        val count = frame[countOffset].toInt() and 0xFF
+        val activeMacs = mutableListOf<String>()
+        var offset = countOffset + 1
+        repeat(count) {
+            if (offset + 8 > frame.size) return AacpEvent.Unknown(OPCODE_CONNECTED_DEVICES, frame.copyOf())
+            val mac = formatMac(frame, offset)
+            val status0 = frame[offset + 6].toInt() and 0xFF
+            val status1 = frame[offset + 7].toInt() and 0xFF
+            if (status0 != 0 || status1 != 0) {
+                activeMacs.add(mac)
+            }
+            offset += 8
+        }
+        return AacpEvent.ConnectedDevicesChanged(activeMacs.size, activeMacs)
+    }
+
+    private fun decodeAudioRoutingFlag(opcode: Int, frame: ByteArray): AacpEvent {
+        if (frame.size < 7) return AacpEvent.Unknown(opcode, frame.copyOf())
+        val flag = frame[6]
+        return when (flag) {
+            0x00.toByte(), 0x01.toByte(), 0x02.toByte() ->
+                AacpEvent.AudioOwnershipChanged(ownedByThisDevice = (flag == 0x01.toByte()))
+            else -> AacpEvent.Unknown(opcode, frame.copyOf())
+        }
+    }
+
+    private fun formatMac(frame: ByteArray, offset: Int): String =
+        (0 until 6).joinToString(":") { idx -> "%02X".format(frame[offset + idx].toInt() and 0xFF) }
 
     private fun decodeBattery(frame: ByteArray): AacpEvent {
         if (frame.size < 7) return AacpEvent.Unknown(OPCODE_BATTERY, frame.copyOf())

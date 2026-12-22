@@ -56,6 +56,7 @@ class PopupOverlayManager(
         private const val AUTO_DISMISS_SHEET_MS = 6_000L
         private const val AUTO_DISMISS_ISLAND_MS = 4_000L
         private const val AUTO_DISMISS_ISLAND_EXPANDED_MS = 7_000L
+        private const val AUTO_DISMISS_TAKEOVER_MS = 7_000L
     }
 
     private val windowManager = context.getSystemService(WindowManager::class.java)
@@ -70,6 +71,10 @@ class PopupOverlayManager(
 
     fun show(style: PopupStyle, forcePreview: Boolean = false) {
         if (style == PopupStyle.OFF) return
+        if (style == PopupStyle.FAST_PAIR_BANNER) {
+            FastPairBannerNotifier.show(context, AirPodsServiceBus.state.value, forcePreview)
+            return
+        }
         if (!Settings.canDrawOverlays(context)) {
             Log.w(TAG, "PopupOverlayManager: SYSTEM_ALERT_WINDOW permission not granted")
             return
@@ -119,33 +124,14 @@ class PopupOverlayManager(
                                 },
                                 onDismiss = { dismiss() },
                             )
-                            PopupStyle.OFF -> Unit
+                            PopupStyle.FAST_PAIR_BANNER, PopupStyle.OFF -> Unit
                         }
                     }
                 }
             }
 
             // FrameLayout wrapper reliably intercepts MotionEvent.ACTION_OUTSIDE before ComposeView consumes touch flow
-            val rootContainer = object : FrameLayout(context) {
-                override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
-                    if (ev.action == MotionEvent.ACTION_OUTSIDE) {
-                        dismiss()
-                        return true
-                    }
-                    return super.dispatchTouchEvent(ev)
-                }
-            }.apply {
-                setViewTreeLifecycleOwner(owner)
-                setViewTreeSavedStateRegistryOwner(owner)
-                setViewTreeViewModelStoreOwner(owner)
-                addView(
-                    composeView,
-                    FrameLayout.LayoutParams(
-                        FrameLayout.LayoutParams.MATCH_PARENT,
-                        FrameLayout.LayoutParams.WRAP_CONTENT,
-                    ),
-                )
-            }
+            val rootContainer = wrapWithOutsideTouchDismiss(owner, composeView)
 
             val gravity = if (style == PopupStyle.DYNAMIC_ISLAND) {
                 Gravity.TOP or Gravity.CENTER_HORIZONTAL
@@ -177,6 +163,87 @@ class PopupOverlayManager(
             }
         }
     }
+
+    fun showTakeoverPill(deviceName: String, onTakeBack: () -> Unit) {
+        if (!Settings.canDrawOverlays(context)) {
+            FastPairBannerNotifier.showTakeover(context, AirPodsServiceBus.state.value)
+            return
+        }
+        mainScope.launch(Dispatchers.Main.immediate) {
+            dismissInternal()
+
+            val owner = OverlayLifecycleOwner().also { it.onCreate() }
+            lifecycleOwner = owner
+
+            val composeView = ComposeView(context).apply {
+                setViewTreeLifecycleOwner(owner)
+                setViewTreeSavedStateRegistryOwner(owner)
+                setViewTreeViewModelStoreOwner(owner)
+                setContent {
+                    MaterialTheme(colorScheme = darkColorScheme()) {
+                        var visible by remember { mutableStateOf(false) }
+                        LaunchedEffect(Unit) { visible = true }
+                        TakeoverDynamicIslandPill(
+                            deviceName = deviceName,
+                            visible = visible,
+                            onTakeBack = {
+                                onTakeBack()
+                                dismiss()
+                            },
+                            onDismiss = { dismiss() },
+                        )
+                    }
+                }
+            }
+
+            val rootContainer = wrapWithOutsideTouchDismiss(owner, composeView)
+            val params = WindowManager.LayoutParams(
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                    WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH,
+                PixelFormat.TRANSLUCENT,
+            ).apply {
+                gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                y = 24
+            }
+
+            runCatching {
+                windowManager.addView(rootContainer, params)
+                currentView = rootContainer
+                rescheduleDismiss(AUTO_DISMISS_TAKEOVER_MS)
+            }.onFailure {
+                Log.e(TAG, "Failed to attach takeover pill: ${it.message}")
+                owner.onDestroy()
+                lifecycleOwner = null
+                FastPairBannerNotifier.showTakeover(context, AirPodsServiceBus.state.value)
+            }
+        }
+    }
+
+    private fun wrapWithOutsideTouchDismiss(owner: OverlayLifecycleOwner, composeView: ComposeView): View =
+        object : FrameLayout(context) {
+            override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+                if (ev.action == MotionEvent.ACTION_OUTSIDE) {
+                    dismiss()
+                    return true
+                }
+                return super.dispatchTouchEvent(ev)
+            }
+        }.apply {
+            setViewTreeLifecycleOwner(owner)
+            setViewTreeSavedStateRegistryOwner(owner)
+            setViewTreeViewModelStoreOwner(owner)
+            addView(
+                composeView,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                ),
+            )
+        }
 
     fun dismiss() {
         mainScope.launch(Dispatchers.Main.immediate) { dismissInternal() }
@@ -505,3 +572,64 @@ private fun DynamicIslandPill(
         }
     }
 }
+
+@Composable
+private fun TakeoverDynamicIslandPill(
+    deviceName: String,
+    visible: Boolean,
+    onTakeBack: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    AnimatedVisibility(
+        visible = visible,
+        enter = slideInVertically(initialOffsetY = { -it }) + fadeIn(),
+        exit = slideOutVertically(targetOffsetY = { -it }) + fadeOut(),
+    ) {
+        Surface(
+            modifier = Modifier
+                .padding(horizontal = 12.dp)
+                .pointerInput(Unit) {
+                    detectVerticalDragGestures { _, dragAmount ->
+                        if (dragAmount < -18f) onDismiss()
+                    }
+                },
+            shape = CircleShape,
+            color = Color(0xFA0E1014),
+            shadowElevation = 14.dp,
+        ) {
+            Row(
+                modifier = Modifier.padding(start = 16.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                AirPodsEarbudGlyph(isLeft = true, dimmed = true, modifier = Modifier.size(18.dp))
+                Column(modifier = Modifier.widthIn(max = 190.dp)) {
+                    Text(
+                        text = "Audio switched to another device",
+                        color = Color.White,
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                    )
+                    Text(
+                        text = deviceName,
+                        color = Color(0xFF9AA4B4),
+                        style = MaterialTheme.typography.labelSmall,
+                        maxLines = 1,
+                    )
+                }
+                FilledTonalButton(
+                    onClick = onTakeBack,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                    colors = ButtonDefaults.filledTonalButtonColors(
+                        containerColor = MaterialTheme.colorScheme.primary,
+                        contentColor = MaterialTheme.colorScheme.onPrimary,
+                    ),
+                ) {
+                    Text("Take Back", style = MaterialTheme.typography.labelSmall, maxLines = 1)
+                }
+            }
+        }
+    }
+}
+

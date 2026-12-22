@@ -92,10 +92,24 @@ enum class HandshakeProfile(val label: String) {
     LEGACY_V2("Legacy (v2)"),
 }
 
-enum class PopupStyle(val label: String) {
-    BOTTOM_SHEET("Case-Open Sheet"),
-    DYNAMIC_ISLAND("Dynamic Island Pill"),
-    OFF("Disabled"),
+enum class PopupStyle(val label: String, val requiresOverlayPermission: Boolean) {
+    FAST_PAIR_BANNER("Fast Pair Banner", false),
+    BOTTOM_SHEET("Case-Open Sheet", true),
+    DYNAMIC_ISLAND("Dynamic Island", true),
+    OFF("Disabled", false),
+}
+
+enum class IdleHandBackTimeout(val durationMs: Long, val label: String) {
+    OFF(0L, "Off"),
+    ONE_MIN(60_000L, "1 min"),
+    THREE_MIN(180_000L, "3 min"),
+    FIVE_MIN(300_000L, "5 min"),
+}
+
+enum class MultipointState(val label: String) {
+    SINGLE_DEVICE("Single Device"),
+    THIS_DEVICE_ACTIVE("This Phone Active"),
+    OTHER_DEVICE_ACTIVE("Another Device Active"),
 }
 
 enum class AttHandle(val handle: Int, val label: String) {
@@ -161,12 +175,15 @@ data class FeatureSettings(
 )
 
 data class AppPreferences(
-    val popupStyle: PopupStyle = PopupStyle.BOTTOM_SHEET,
+    val popupStyle: PopupStyle = PopupStyle.FAST_PAIR_BANNER,
     val suppressPopupWhenScreenOff: Boolean = true,
     val conversationalDuckingEnabled: Boolean = true,
     val conversationalDuckOnlyBothInEar: Boolean = false,
     val privilegedSpeakerRerouteEnabled: Boolean = false,
     val batteryAlertsEnabled: Boolean = true,
+    val autoHandoffPullOnPlay: Boolean = false,
+    val autoHandoffRecencySec: Int = 60,
+    val idleHandBackTimeout: IdleHandBackTimeout = IdleHandBackTimeout.OFF,
     val handshakeProfile: HandshakeProfile = HandshakeProfile.AUTO_V8_WITH_V2_FALLBACK,
 )
 
@@ -208,6 +225,10 @@ data class AirPodsState(
     val bleBatteryPrecise: Boolean = false,
     val lidOpen: Boolean = false,
     val speechDetected: Boolean = false,
+    val multipointState: MultipointState = MultipointState.SINGLE_DEVICE,
+    val connectedPeerCount: Int = 0,
+    val activeAudioOwnerMac: String? = null,
+    val handoffStatus: String? = null,
     val clickHoldNotice: String? = null,
     val lastError: String? = null,
 ) {
@@ -219,6 +240,15 @@ sealed interface AacpEvent {
     data class EarDetectionReport(val primary: EarPlacement, val secondary: EarPlacement) : AacpEvent
     data class ControlStateChanged(val commandId: Byte, val data1: Byte, val data2: Byte) : AacpEvent
     data class ConversationalSpeechChanged(val speaking: Boolean) : AacpEvent
+    data class AudioOwnershipChanged(
+        val ownedByThisDevice: Boolean,
+        val activeSourceMac: String? = null,
+        val sourceType: Int = 0,
+    ) : AacpEvent
+    data class ConnectedDevicesChanged(
+        val activeDeviceCount: Int,
+        val deviceMacs: List<String>,
+    ) : AacpEvent
     data class KeysReceived(val keys: AirPodsKeys) : AacpEvent
     data class DeviceInfoReceived(val model: String?, val firmware: String?) : AacpEvent
     data class Unknown(val opcode: Int, val raw: ByteArray) : AacpEvent

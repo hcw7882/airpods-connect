@@ -1,6 +1,6 @@
 id=airpods_connect_systemapp
 name=AirPods Connect System App Bridge
-version=v0.4.0
-versionCode=4
+version=v0.5.0
+versionCode=5
 author=hcw7882
 description=Installs AirPods Connect into /system/priv-app with BLUETOOTH_PRIVILEGED and MODIFY_PHONE_STATE on OnePlus 15 (KernelSU Next / Magisk).

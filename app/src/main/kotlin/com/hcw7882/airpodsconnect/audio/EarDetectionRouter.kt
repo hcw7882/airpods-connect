@@ -36,6 +36,7 @@ class EarDetectionRouter(
     private var previousState: EarState? = null
     private var pausedByEarRemoval = false
     private var audioSuspendedToSpeaker = false
+    val isAudioSuspendedToSpeaker: Boolean get() = audioSuspendedToSpeaker
 
     private val profileListener = object : BluetoothProfile.ServiceListener {
         override fun onServiceConnected(profile: Int, proxy: BluetoothProfile) {

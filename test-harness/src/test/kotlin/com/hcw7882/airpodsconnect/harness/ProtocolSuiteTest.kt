@@ -370,4 +370,302 @@ class ProtocolSuiteTest {
         assertArrayEquals(byteArrayOf(0x00, 0x00, 0x00, 0x00), HearingAidCodec.encodeConversationBoostFloat(false))
         assertEquals(1.0f, HearingAidCodec.decodeLeFloat(HearingAidCodec.encodeConversationBoostFloat(true)))
     }
+
+    @Test
+    fun `AutoHandoffEngine handles pull-on-play, staleness, cooldown, call priority, and idle hand-back timer`() {
+        val engine = AutoHandoffEngine(cooldownMs = 15_000L)
+
+        // Rejected when BLE report is stale (> 60s)
+        assertEquals(
+            AutoHandoffEngine.HandoffAction.None,
+            engine.evaluate(
+                AutoHandoffEngine.HandoffSnapshot(
+                    nowMs = 100_000L,
+                    isBonded = true,
+                    isAudioConnectedHere = false,
+                    isMediaPlaying = true,
+                    isCallActive = false,
+                    lastVerifiedBleSeenMs = 39_999L,
+                    bleNearbyOrInEar = true,
+                    pullEnabled = true,
+                    recencyWindowMs = 60_000L,
+                )
+            )
+        )
+
+        // Rejected when nearby/in-ear flag is false even if timestamp is fresh
+        assertEquals(
+            AutoHandoffEngine.HandoffAction.None,
+            engine.evaluate(
+                AutoHandoffEngine.HandoffSnapshot(
+                    nowMs = 100_000L,
+                    isBonded = true,
+                    isAudioConnectedHere = false,
+                    isMediaPlaying = true,
+                    isCallActive = false,
+                    lastVerifiedBleSeenMs = 95_000L,
+                    bleNearbyOrInEar = false,
+                    pullEnabled = true,
+                    recencyWindowMs = 60_000L,
+                )
+            )
+        )
+
+        // Pull-on-play succeeds when bonded, disconnected, media playing, and verified BLE seen within 60s
+        assertEquals(
+            AutoHandoffEngine.HandoffAction.PullAudioToThisPhone(AutoHandoffEngine.HandoffTrigger.MEDIA_PLAYBACK),
+            engine.evaluate(
+                AutoHandoffEngine.HandoffSnapshot(
+                    nowMs = 100_000L,
+                    isBonded = true,
+                    isAudioConnectedHere = false,
+                    isMediaPlaying = true,
+                    isCallActive = false,
+                    lastVerifiedBleSeenMs = 40_000L,
+                    bleNearbyOrInEar = true,
+                    pullEnabled = true,
+                    recencyWindowMs = 60_000L,
+                )
+            )
+        )
+
+        // Repeated media pull within 15s cooldown is suppressed
+        assertEquals(
+            AutoHandoffEngine.HandoffAction.None,
+            engine.evaluate(
+                AutoHandoffEngine.HandoffSnapshot(
+                    nowMs = 110_000L,
+                    isBonded = true,
+                    isAudioConnectedHere = false,
+                    isMediaPlaying = true,
+                    isCallActive = false,
+                    lastVerifiedBleSeenMs = 105_000L,
+                    bleNearbyOrInEar = true,
+                    pullEnabled = true,
+                    recencyWindowMs = 60_000L,
+                )
+            )
+        )
+
+        // Voice call overrides a recent media-pull cooldown once
+        assertEquals(
+            AutoHandoffEngine.HandoffAction.PullAudioToThisPhone(AutoHandoffEngine.HandoffTrigger.VOICE_CALL),
+            engine.evaluate(
+                AutoHandoffEngine.HandoffSnapshot(
+                    nowMs = 111_000L,
+                    isBonded = true,
+                    isAudioConnectedHere = false,
+                    isMediaPlaying = false,
+                    isCallActive = true,
+                    lastVerifiedBleSeenMs = 105_000L,
+                    bleNearbyOrInEar = true,
+                    pullEnabled = true,
+                    recencyWindowMs = 60_000L,
+                )
+            )
+        )
+
+        // Repeated voice call within cooldown is suppressed
+        assertEquals(
+            AutoHandoffEngine.HandoffAction.None,
+            engine.evaluate(
+                AutoHandoffEngine.HandoffSnapshot(
+                    nowMs = 120_000L,
+                    isBonded = true,
+                    isAudioConnectedHere = false,
+                    isMediaPlaying = false,
+                    isCallActive = true,
+                    lastVerifiedBleSeenMs = 115_000L,
+                    bleNearbyOrInEar = true,
+                    pullEnabled = true,
+                    recencyWindowMs = 60_000L,
+                )
+            )
+        )
+
+        // Idle hand-back timer starts when audio stops while connected
+        assertEquals(
+            AutoHandoffEngine.HandoffAction.None,
+            engine.evaluate(
+                AutoHandoffEngine.HandoffSnapshot(
+                    nowMs = 200_000L,
+                    isBonded = true,
+                    isAudioConnectedHere = true,
+                    isMediaPlaying = false,
+                    isCallActive = false,
+                    lastVerifiedBleSeenMs = 190_000L,
+                    pullEnabled = false,
+                    idleHandBackTimeoutMs = 60_000L,
+                )
+            )
+        )
+        assertEquals(40_000L, engine.remainingIdleMs(220_000L, 60_000L))
+
+        // Resuming media before timeout resets the idle timer
+        assertEquals(
+            AutoHandoffEngine.HandoffAction.None,
+            engine.evaluate(
+                AutoHandoffEngine.HandoffSnapshot(
+                    nowMs = 250_000L,
+                    isBonded = true,
+                    isAudioConnectedHere = true,
+                    isMediaPlaying = true,
+                    isCallActive = false,
+                    lastVerifiedBleSeenMs = 240_000L,
+                    pullEnabled = false,
+                    idleHandBackTimeoutMs = 60_000L,
+                )
+            )
+        )
+        assertNull(engine.remainingIdleMs(255_000L, 60_000L))
+
+        // Stop media again -> restart timer and fire ReleaseIdleAudio once when elapsed >= timeout
+        assertEquals(
+            AutoHandoffEngine.HandoffAction.None,
+            engine.evaluate(
+                AutoHandoffEngine.HandoffSnapshot(
+                    nowMs = 300_000L,
+                    isBonded = true,
+                    isAudioConnectedHere = true,
+                    isMediaPlaying = false,
+                    isCallActive = false,
+                    lastVerifiedBleSeenMs = 290_000L,
+                    pullEnabled = false,
+                    idleHandBackTimeoutMs = 60_000L,
+                )
+            )
+        )
+        assertEquals(
+            AutoHandoffEngine.HandoffAction.ReleaseIdleAudio(60_000L),
+            engine.evaluate(
+                AutoHandoffEngine.HandoffSnapshot(
+                    nowMs = 360_000L,
+                    isBonded = true,
+                    isAudioConnectedHere = true,
+                    isMediaPlaying = false,
+                    isCallActive = false,
+                    lastVerifiedBleSeenMs = 350_000L,
+                    pullEnabled = false,
+                    idleHandBackTimeoutMs = 60_000L,
+                )
+            )
+        )
+
+        // Does not repeat release while still connected and idle
+        assertEquals(
+            AutoHandoffEngine.HandoffAction.None,
+            engine.evaluate(
+                AutoHandoffEngine.HandoffSnapshot(
+                    nowMs = 420_000L,
+                    isBonded = true,
+                    isAudioConnectedHere = true,
+                    isMediaPlaying = false,
+                    isCallActive = false,
+                    lastVerifiedBleSeenMs = 410_000L,
+                    pullEnabled = false,
+                    idleHandBackTimeoutMs = 60_000L,
+                )
+            )
+        )
+        assertNull(engine.remainingIdleMs(425_000L, 60_000L))
+    }
+
+    @Test
+    fun `AacpCodec and StateReducer handle Multipoint ownership, connected devices, claim audio, and Unknown fallbacks`() {
+        assertArrayEquals(
+            byteArrayOf(0x04, 0x00, 0x04, 0x00, 0x09, 0x00, 0x06, 0x01, 0x00, 0x00, 0x00),
+            AacpCodec.encodeClaimAudio(),
+        )
+
+        val localMac = "AA:BB:CC:11:22:33"
+        val peerMac = "DE:AD:BE:EF:00:01"
+
+        var state = AirPodsState(a2dpConnected = true)
+
+        // 0x0009 cmd 0x06 (owns connection): 0x00 -> OTHER_DEVICE_ACTIVE, 0x01 -> THIS_DEVICE_ACTIVE
+        val notOwned06 = byteArrayOf(0x04, 0x00, 0x04, 0x00, 0x09, 0x00, 0x06, 0x00, 0x00, 0x00, 0x00)
+        val owned06 = AacpCodec.encodeClaimAudio()
+        state = StateReducer.reduce(state, AacpCodec.decodeNotification(notOwned06), localHostMac = localMac)
+        assertEquals(MultipointState.OTHER_DEVICE_ACTIVE, state.multipointState)
+        state = StateReducer.reduce(state, AacpCodec.decodeNotification(owned06), localHostMac = localMac)
+        assertEquals(MultipointState.THIS_DEVICE_ACTIVE, state.multipointState)
+
+        // 0x0009 cmd 0x04 and 0x14 ownership flags
+        val routing04Other = byteArrayOf(0x04, 0x00, 0x04, 0x00, 0x09, 0x00, 0x04, 0x02, 0x00, 0x00, 0x00)
+        val routing14This = byteArrayOf(0x04, 0x00, 0x04, 0x00, 0x09, 0x00, 0x14, 0x01, 0x00, 0x00, 0x00)
+        state = StateReducer.reduce(state, AacpCodec.decodeNotification(routing04Other), localHostMac = localMac)
+        assertEquals(MultipointState.OTHER_DEVICE_ACTIVE, state.multipointState)
+        state = StateReducer.reduce(state, AacpCodec.decodeNotification(routing14This), localHostMac = localMac)
+        assertEquals(MultipointState.THIS_DEVICE_ACTIVE, state.multipointState)
+
+        // 0x000E audio source with peer MAC vs localHostMac (case-insensitive)
+        val sourcePeer = byteArrayOf(
+            0x04, 0x00, 0x04, 0x00, 0x0E, 0x00,
+            0xDE.toByte(), 0xAD.toByte(), 0xBE.toByte(), 0xEF.toByte(), 0x00, 0x01,
+            0x00,
+        )
+        val sourceLocal = byteArrayOf(
+            0x04, 0x00, 0x04, 0x00, 0x0E, 0x00,
+            0xAA.toByte(), 0xBB.toByte(), 0xCC.toByte(), 0x11, 0x22, 0x33,
+            0x01,
+        )
+        state = StateReducer.reduce(state, AacpCodec.decodeNotification(sourcePeer), localHostMac = localMac.lowercase())
+        assertEquals(MultipointState.OTHER_DEVICE_ACTIVE, state.multipointState)
+        assertEquals(peerMac, state.activeAudioOwnerMac)
+
+        state = StateReducer.reduce(state, AacpCodec.decodeNotification(sourceLocal), localHostMac = localMac.lowercase())
+        assertEquals(MultipointState.THIS_DEVICE_ACTIVE, state.multipointState)
+        assertEquals(localMac, state.activeAudioOwnerMac)
+
+        // 0x002E connected devices (2 active -> count=2, then 1 active -> SINGLE_DEVICE)
+        val twoDevices = byteArrayOf(
+            0x04, 0x00, 0x04, 0x00, 0x2E, 0x00, 0x00, 0x02,
+            0xAA.toByte(), 0xBB.toByte(), 0xCC.toByte(), 0x11, 0x22, 0x33, 0x01, 0x00,
+            0xDE.toByte(), 0xAD.toByte(), 0xBE.toByte(), 0xEF.toByte(), 0x00, 0x01, 0x02, 0x00,
+        )
+        val oneDevice = byteArrayOf(
+            0x04, 0x00, 0x04, 0x00, 0x2E, 0x00, 0x00, 0x01,
+            0xAA.toByte(), 0xBB.toByte(), 0xCC.toByte(), 0x11, 0x22, 0x33, 0x01, 0x00,
+        )
+        state = StateReducer.reduce(state.copy(multipointState = MultipointState.SINGLE_DEVICE), AacpCodec.decodeNotification(twoDevices))
+        assertEquals(2, state.connectedPeerCount)
+        assertEquals(MultipointState.THIS_DEVICE_ACTIVE, state.multipointState)
+
+        state = StateReducer.reduce(state, AacpCodec.decodeNotification(oneDevice))
+        assertEquals(1, state.connectedPeerCount)
+        assertEquals(MultipointState.SINGLE_DEVICE, state.multipointState)
+
+        // 0x0033 / 0x0034 ownership flags + Unknown fallback on invalid/short payloads
+        val routing33Other = byteArrayOf(0x04, 0x00, 0x04, 0x00, 0x33, 0x00, 0x00)
+        val routing34This = byteArrayOf(0x04, 0x00, 0x04, 0x00, 0x34, 0x00, 0x01)
+        val routing33Invalid = byteArrayOf(0x04, 0x00, 0x04, 0x00, 0x33, 0x00, 0x09)
+        val sourceShort = byteArrayOf(0x04, 0x00, 0x04, 0x00, 0x0E, 0x00, 0x01, 0x02)
+        val devicesShort = byteArrayOf(0x04, 0x00, 0x04, 0x00, 0x2E, 0x00, 0x00, 0x02, 0x01)
+
+        state = StateReducer.reduce(state, AacpCodec.decodeNotification(routing33Other))
+        assertEquals(MultipointState.OTHER_DEVICE_ACTIVE, state.multipointState)
+        state = StateReducer.reduce(state, AacpCodec.decodeNotification(routing34This))
+        assertEquals(MultipointState.THIS_DEVICE_ACTIVE, state.multipointState)
+        assertTrue(AacpCodec.decodeNotification(routing33Invalid) is AacpEvent.Unknown)
+        assertTrue(AacpCodec.decodeNotification(sourceShort) is AacpEvent.Unknown)
+        assertTrue(AacpCodec.decodeNotification(devicesShort) is AacpEvent.Unknown)
+    }
+
+    @Test
+    fun `PopupStyle FAST_PAIR_BANNER requires no overlay permission and fires in PopupTriggerEngine`() {
+        assertFalse(PopupStyle.FAST_PAIR_BANNER.requiresOverlayPermission)
+        assertFalse(PopupStyle.OFF.requiresOverlayPermission)
+        assertTrue(PopupStyle.BOTTOM_SHEET.requiresOverlayPermission)
+        assertTrue(PopupStyle.DYNAMIC_ISLAND.requiresOverlayPermission)
+        assertEquals(PopupStyle.FAST_PAIR_BANNER, AppPreferences().popupStyle)
+
+        val engine = PopupTriggerEngine(cooldownMs = 12_000L, absenceResetMs = 15_000L)
+        val prefs = AppPreferences(popupStyle = PopupStyle.FAST_PAIR_BANNER, suppressPopupWhenScreenOff = true)
+        val closed = BleProximityReport(0x2024, BatteryState(90, 90, 80), lidOpen = false, verifiedByIrk = true, lidStateReliable = true)
+        val open = closed.copy(lidOpen = true)
+
+        assertFalse(engine.onBleReport(closed, nowMs = 1_000L, screenInteractive = true, prefs = prefs))
+        assertTrue(engine.onBleReport(open, nowMs = 2_000L, screenInteractive = true, prefs = prefs))
+        assertTrue(engine.onActiveConnect(nowMs = 20_000L, screenInteractive = true, prefs = prefs))
+    }
 }

@@ -23,6 +23,7 @@ interface AirPodsCommandHandler {
     fun setVolumeSwipeSpeed(speed: VolumeSwipeSpeed)
     fun setCallControlMode(mode: CallControlMode)
     fun onProfileDisconnected(macAddress: String, profileType: Int)
+    fun takeBackAudio()
     fun updatePreferences(prefs: AppPreferences)
     fun previewPopup(style: PopupStyle)
     suspend fun readAttHandle(handle: AttHandle): Result<ByteArray>

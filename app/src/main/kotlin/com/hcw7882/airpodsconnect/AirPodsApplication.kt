@@ -12,6 +12,7 @@ class AirPodsApplication : Application() {
         private const val TAG = "AirPodsConnect"
         const val CHANNEL_SERVICE = "airpods_connect_service"
         const val CHANNEL_ALERTS = "airpods_connect_alerts"
+        const val CHANNEL_POPUP_BANNER = "airpods_connect_popup_banner"
     }
 
     override fun attachBaseContext(base: Context) {
@@ -48,6 +49,16 @@ class AirPodsApplication : Application() {
             description = "Smart low-case-battery and full-charge notifications"
             setShowBadge(true)
         }
-        nm.createNotificationChannels(listOf(serviceChannel, alertsChannel))
+        val popupBannerChannel = NotificationChannel(
+            CHANNEL_POPUP_BANNER,
+            "AirPods Fast Pair Banner",
+            NotificationManager.IMPORTANCE_HIGH,
+        ).apply {
+            description = "Silent auto-dismissing heads-up banners for case-open and audio handoff"
+            setSound(null, null)
+            enableVibration(false)
+            setShowBadge(false)
+        }
+        nm.createNotificationChannels(listOf(serviceChannel, alertsChannel, popupBannerChannel))
     }
 }

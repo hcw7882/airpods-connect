@@ -5,6 +5,7 @@ import android.app.Notification
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
 import android.content.Context
@@ -16,8 +17,10 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import com.hcw7882.airpodsconnect.AirPodsApplication
 import com.hcw7882.airpodsconnect.MainActivity
+import com.hcw7882.airpodsconnect.audio.AutoHandoffController
 import com.hcw7882.airpodsconnect.audio.ConversationalAwarenessDucker
 import com.hcw7882.airpodsconnect.audio.EarDetectionRouter
+import com.hcw7882.airpodsconnect.overlay.FastPairBannerNotifier
 import com.hcw7882.airpodsconnect.overlay.PopupOverlayManager
 import com.hcw7882.airpodsconnect.protocol.*
 import com.hcw7882.airpodsconnect.storage.AppPreferencesStore
@@ -32,9 +35,10 @@ import kotlinx.coroutines.*
 
 /**
  * Persistent foreground service coordinating AACP (0x1001), on-demand ATT (0x001f),
- * IRK+ENC-backed 1% BLE Continuity fallback, Case-Open/Dynamic-Island popups,
+ * IRK+ENC-backed 1% BLE Continuity fallback, Fast Pair / Case-Open / Dynamic-Island popups,
  * Conversational Awareness media ducking, privileged ear-detection routing,
- * smart battery alerts, and Jetpack Glance widget updates.
+ * Software Auto-Handoff, 2-Device Multipoint takeover handling, smart battery alerts,
+ * and Jetpack Glance widget updates.
  */
 class AirPodsForegroundService : Service(), AirPodsCommandHandler {
 
@@ -49,6 +53,7 @@ class AirPodsForegroundService : Service(), AirPodsCommandHandler {
         const val ACTION_PROFILE_STATE = "com.hcw7882.airpodsconnect.ACTION_PROFILE_STATE"
         const val ACTION_CYCLE_MODE = "com.hcw7882.airpodsconnect.ACTION_CYCLE_MODE"
         const val ACTION_SET_MODE = "com.hcw7882.airpodsconnect.ACTION_SET_MODE"
+        const val ACTION_TAKE_BACK_AUDIO = "com.hcw7882.airpodsconnect.ACTION_TAKE_BACK_AUDIO"
 
         const val EXTRA_DEVICE_ADDRESS = "extra_device_address"
         const val EXTRA_PROFILE_TYPE = "extra_profile_type"
@@ -84,6 +89,7 @@ class AirPodsForegroundService : Service(), AirPodsCommandHandler {
     private lateinit var earRouter: EarDetectionRouter
     private lateinit var caDucker: ConversationalAwarenessDucker
     private lateinit var popupManager: PopupOverlayManager
+    private lateinit var autoHandoff: AutoHandoffController
     private val popupTrigger = PopupTriggerEngine()
     private val batteryAlertEngine = BatteryAlertEngine()
 
@@ -115,6 +121,31 @@ class AirPodsForegroundService : Service(), AirPodsCommandHandler {
             sessionManager.setInternalAudioSuspension(suspended)
         }
 
+        autoHandoff = AutoHandoffController(
+            context = this,
+            scope = serviceScope,
+            getState = { AirPodsServiceBus.state.value },
+            findBondedAirPods = { findBondedAirPods() },
+            onPullRequested = { device, trigger, privilegedConnected ->
+                sessionManager.connect(device)
+                val statusMsg = if (privilegedConnected) {
+                    "Auto-pulled (${trigger.name.lowercase()})"
+                } else {
+                    "Requested connect (install :ksu-systemapp for silent A2DP pull)"
+                }
+                AirPodsServiceBus.updateState { it.copy(handoffStatus = statusMsg) }
+                AirPodsServiceBus.appendTrace("SYS", statusMsg, device.address)
+            },
+            onIdleReleaseRequested = { idleMs, _ ->
+                // Preserve ADR-004: ensure internal suspension is false so ACL releases cleanly
+                sessionManager.setInternalAudioSuspension(false)
+                sessionManager.disconnect(stopAutoReconnect = true)
+                val msg = "Released idle link after ${idleMs / 1000}s"
+                AirPodsServiceBus.updateState { it.copy(handoffStatus = msg) }
+                AirPodsServiceBus.appendTrace("SYS", msg, "")
+            },
+        )
+
         sessionManager = AacpSessionManager(
             scope = serviceScope,
             getHandshakeProfile = { AirPodsServiceBus.state.value.preferences.handshakeProfile },
@@ -134,6 +165,7 @@ class AirPodsForegroundService : Service(), AirPodsCommandHandler {
                 if (popupTrigger.onActiveConnect(System.currentTimeMillis(), popupManager.isScreenInteractive(), prefs)) {
                     popupManager.show(prefs.popupStyle)
                 }
+                autoHandoff.onStateOrPrefsChanged()
                 refreshNotificationAndWidget()
             },
             onHandshakeComplete = {
@@ -151,6 +183,7 @@ class AirPodsForegroundService : Service(), AirPodsCommandHandler {
                         lastError = error,
                     )
                 }
+                autoHandoff.onStateOrPrefsChanged()
                 refreshNotificationAndWidget()
             },
             onEvent = { event -> handleAacpEvent(event) },
@@ -175,6 +208,7 @@ class AirPodsForegroundService : Service(), AirPodsCommandHandler {
             ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE,
         )
         bleScanner.start()
+        autoHandoff.start()
         scheduleWidgetRefresh()
     }
 
@@ -182,6 +216,7 @@ class AirPodsForegroundService : Service(), AirPodsCommandHandler {
         when (intent?.action) {
             ACTION_CYCLE_MODE -> cycleListeningMode()
             ACTION_SET_MODE -> handleSetModeIntent(intent)
+            ACTION_TAKE_BACK_AUDIO -> takeBackAudio()
             ACTION_PROFILE_STATE -> handleProfileIntent(intent)
             ACTION_START_AND_CONNECT, null -> {
                 val addr = intent?.getStringExtra(EXTRA_DEVICE_ADDRESS)
@@ -195,8 +230,10 @@ class AirPodsForegroundService : Service(), AirPodsCommandHandler {
         clickHoldConfirmJob?.cancel()
         widgetRefreshJob?.cancel()
         popupManager.dismiss()
+        FastPairBannerNotifier.cancelTakeover(this)
         caDucker.release()
         earRouter.release()
+        autoHandoff.release()
         bleScanner.stop()
         sessionManager.disconnect(stopAutoReconnect = true)
         AirPodsServiceBus.commandHandler = null
@@ -216,7 +253,7 @@ class AirPodsForegroundService : Service(), AirPodsCommandHandler {
         if (AirPodsServiceBus.state.value.isAacpConnected) {
             setListeningMode(mode)
         } else {
-            // Queue requested mode with short TTL so Glance widget cold-start taps apply automatically post-handshake
+            // Queue requested mode with short TTL so Glance widget / Fast Pair banner cold-start taps apply post-handshake
             pendingListeningMode = mode to (System.currentTimeMillis() + PENDING_MODE_TTL_MS)
             AirPodsServiceBus.appendTrace("SYS", "Queued ListeningMode(${mode.label}) pending AACP connect", "")
             connectPreferredAirPods()
@@ -240,6 +277,7 @@ class AirPodsForegroundService : Service(), AirPodsCommandHandler {
         val connected = intent.getBooleanExtra(EXTRA_PROFILE_CONNECTED, false)
 
         if (connected) {
+            FastPairBannerNotifier.cancelTakeover(this)
             AirPodsServiceBus.updateState { cur ->
                 when (profileType) {
                     BluetoothProfile.A2DP -> cur.copy(a2dpConnected = true)
@@ -250,12 +288,14 @@ class AirPodsForegroundService : Service(), AirPodsCommandHandler {
             val adapter = getSystemService(BluetoothManager::class.java)?.adapter ?: return
             val device = runCatching { adapter.getRemoteDevice(address) }.getOrNull() ?: return
             sessionManager.onAudioProfileConnected(device)
+            autoHandoff.onStateOrPrefsChanged()
         } else {
             onProfileDisconnected(address, profileType)
         }
     }
 
     override fun onProfileDisconnected(macAddress: String, profileType: Int) {
+        val prevState = AirPodsServiceBus.state.value
         AirPodsServiceBus.updateState { cur ->
             when (profileType) {
                 BluetoothProfile.A2DP -> cur.copy(a2dpConnected = false)
@@ -264,13 +304,26 @@ class AirPodsForegroundService : Service(), AirPodsCommandHandler {
             }
         }
         val state = AirPodsServiceBus.state.value
+
+        if (
+            profileType == BluetoothProfile.A2DP &&
+            prevState.isAacpConnected &&
+            !earRouter.isAudioSuspendedToSpeaker &&
+            state.connectedPeerCount >= 2
+        ) {
+            AirPodsServiceBus.updateState { it.copy(multipointState = MultipointState.OTHER_DEVICE_ACTIVE) }
+            showTakeoverPrompt(AirPodsServiceBus.state.value)
+        }
+
+        autoHandoff.onStateOrPrefsChanged()
         if (!state.a2dpConnected && !state.hfpConnected) {
-            // Both audio profiles dropped -> trigger 3.5s multi-device ACL release timer
+            // Both audio profiles dropped -> trigger 3.5s multi-device ACL release timer (ADR-004)
             sessionManager.onAudioProfilesDisconnected()
         }
     }
 
     private fun handleBleReport(report: BleProximityReport) {
+        val nowMs = System.currentTimeMillis()
         val prefs = AirPodsServiceBus.state.value.preferences
         if (!AirPodsServiceBus.state.value.isAacpConnected) {
             AirPodsServiceBus.updateState {
@@ -296,17 +349,25 @@ class AirPodsForegroundService : Service(), AirPodsCommandHandler {
             }
         }
 
-        if (popupTrigger.onBleReport(report, System.currentTimeMillis(), popupManager.isScreenInteractive(), prefs)) {
+        if (report.verifiedByIrk) {
+            autoHandoff.onVerifiedBleReport(report, nowMs)
+        }
+
+        if (popupTrigger.onBleReport(report, nowMs, popupManager.isScreenInteractive(), prefs)) {
             popupManager.show(prefs.popupStyle)
         }
     }
 
     @SuppressLint("MissingPermission")
-    override fun connectPreferredAirPods() {
-        val adapter = getSystemService(BluetoothManager::class.java)?.adapter ?: return
-        val target = adapter.bondedDevices.orEmpty().firstOrNull {
+    private fun findBondedAirPods(): BluetoothDevice? {
+        val adapter = getSystemService(BluetoothManager::class.java)?.adapter ?: return null
+        return adapter.bondedDevices.orEmpty().firstOrNull {
             it.name?.contains("AirPods", ignoreCase = true) == true
         }
+    }
+
+    override fun connectPreferredAirPods() {
+        val target = findBondedAirPods()
         if (target != null) {
             sessionManager.connect(target)
         } else {
@@ -318,6 +379,29 @@ class AirPodsForegroundService : Service(), AirPodsCommandHandler {
 
     override fun disconnectAndReleaseAcl() {
         sessionManager.disconnect(stopAutoReconnect = true)
+    }
+
+    override fun takeBackAudio() {
+        FastPairBannerNotifier.cancelTakeover(this)
+        val bonded = findBondedAirPods()
+        val state = AirPodsServiceBus.state.value
+        if (state.isAacpConnected) {
+            sessionManager.sendClaimAudio()
+        }
+        val privileged = bonded?.let { autoHandoff.connectAudioProfiles(it) } ?: false
+        if (!state.isAacpConnected) {
+            connectPreferredAirPods()
+        }
+        AirPodsServiceBus.updateState {
+            it.copy(
+                handoffStatus = if (privileged || state.isAacpConnected) {
+                    "Requested audio ownership back"
+                } else {
+                    "Reconnect triggered (install :ksu-systemapp for silent A2DP pull)"
+                }
+            )
+        }
+        AirPodsServiceBus.appendTrace("SYS", "Take Back audio requested", bonded?.address ?: "")
     }
 
     @SuppressLint("MissingPermission")
@@ -394,6 +478,7 @@ class AirPodsForegroundService : Service(), AirPodsCommandHandler {
     override fun updatePreferences(prefs: AppPreferences) {
         prefsStore.save(prefs)
         AirPodsServiceBus.updateState { it.copy(preferences = prefs) }
+        autoHandoff.onStateOrPrefsChanged()
     }
 
     override fun previewPopup(style: PopupStyle) {
@@ -417,8 +502,18 @@ class AirPodsForegroundService : Service(), AirPodsCommandHandler {
             clickHoldConfirmJob?.cancel()
         }
 
+        val prevMultipoint = AirPodsServiceBus.state.value.multipointState
         AirPodsServiceBus.updateState { StateReducer.reduce(it, event) }
         val state = AirPodsServiceBus.state.value
+
+        if (
+            prevMultipoint != MultipointState.OTHER_DEVICE_ACTIVE &&
+            state.multipointState == MultipointState.OTHER_DEVICE_ACTIVE
+        ) {
+            showTakeoverPrompt(state)
+        } else if (state.multipointState == MultipointState.THIS_DEVICE_ACTIVE) {
+            FastPairBannerNotifier.cancelTakeover(this)
+        }
 
         when (event) {
             is AacpEvent.EarDetectionReport -> {
@@ -453,6 +548,14 @@ class AirPodsForegroundService : Service(), AirPodsCommandHandler {
             else -> Unit
         }
         refreshNotificationAndWidget()
+    }
+
+    private fun showTakeoverPrompt(state: AirPodsState) {
+        if (state.preferences.popupStyle == PopupStyle.DYNAMIC_ISLAND) {
+            popupManager.showTakeoverPill(state.deviceName) { takeBackAudio() }
+        } else {
+            FastPairBannerNotifier.showTakeover(this, state)
+        }
     }
 
     private fun dispatchBatteryAlerts(battery: BatteryState, enabled: Boolean) {
@@ -510,7 +613,7 @@ class AirPodsForegroundService : Service(), AirPodsCommandHandler {
             this, 0, Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
-        val cycleIntent = PendingIntent.getService(
+        val cycleIntent = PendingIntent.getForegroundService(
             this, 1,
             Intent(this, AirPodsForegroundService::class.java).apply { action = ACTION_CYCLE_MODE },
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,

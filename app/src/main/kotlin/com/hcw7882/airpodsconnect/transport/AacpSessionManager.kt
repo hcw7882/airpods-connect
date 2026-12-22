@@ -205,6 +205,12 @@ class AacpSessionManager(
         }
     }
 
+    fun sendClaimAudio() {
+        scope.launch(Dispatchers.IO) {
+            writePacket("ClaimAudio(0x06=1)", AacpCodec.encodeClaimAudio())
+        }
+    }
+
     private suspend fun performHandshakeSequence() {
         val useV8 = when (getHandshakeProfile()) {
             HandshakeProfile.FIRMWARE_9A348_V8 -> true
