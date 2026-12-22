@@ -1,0 +1,30 @@
+# Gradle / Android
+.gradle/
+build/
+**/build/
+local.properties
+*.apk
+*.aab
+*.ap_
+*.dex
+*.class
+*.keystore
+*.jks
+*.zip
+
+# IDE
+.idea/
+*.iml
+.vscode/
+.DS_Store
+
+# Rust / NDK
+target/
+Cargo.lock
+
+# Captures & Logs (never commit raw HCI logs containing MACs/keys)
+*.log
+*.pklg
+*.pcap
+*.pcapng
+captures/

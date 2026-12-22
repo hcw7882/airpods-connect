@@ -1,0 +1,373 @@
+package com.hcw7882.airpodsconnect.harness
+
+import com.hcw7882.airpodsconnect.protocol.*
+import org.junit.jupiter.api.Assertions.*
+import org.junit.jupiter.api.Test
+
+class ProtocolSuiteTest {
+
+    @Test
+    fun `handshakes, feature flags, and notification mask match AirPods Pro 2 specs`() {
+        assertArrayEquals(
+            byteArrayOf(0x04, 0x00, 0x04, 0x00, 0x0F, 0x00, 0xFF.toByte(), 0xFF.toByte(), 0xFE.toByte(), 0xFF.toByte()),
+            AacpCodec.ENABLE_NOTIFICATIONS_PACKET,
+        )
+        assertArrayEquals(
+            byteArrayOf(0x04, 0x00, 0x04, 0x00, 0x4D, 0x00, 0xFF.toByte(), 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00),
+            AacpCodec.SET_FEATURE_FLAGS_PACKET,
+        )
+        assertEquals(0x08.toByte(), AacpCodec.HANDSHAKE_V8_PACKET[6])
+        assertEquals(0x02.toByte(), AacpCodec.HANDSHAKE_V2_PACKET[6])
+        assertArrayEquals(
+            byteArrayOf(0x04, 0x00, 0x04, 0x00, 0x30, 0x00, 0x05, 0x00),
+            AacpCodec.MAGIC_KEY_QUERY_PACKET,
+        )
+    }
+
+    @Test
+    fun `stream framer strips leading garbage and splits coalesced ear-detection and control packets cleanly`() {
+        val framer = AacpStreamFramer()
+        val earPacket = byteArrayOf(0x04, 0x00, 0x04, 0x00, 0x06, 0x00, 0x00, 0x01)
+        val ancPacket = AacpCodec.encodeListeningMode(ListeningMode.ANC)
+        val coalesced = byteArrayOf(0xDE.toByte(), 0xAD.toByte()) + earPacket + ancPacket
+
+        val frames = framer.feed(coalesced)
+        assertEquals(2, frames.size)
+        assertArrayEquals(earPacket, frames[0])
+        assertArrayEquals(ancPacket, frames[1])
+    }
+
+    @Test
+    fun `stream framer reassembles a fragmented 11-byte control frame across two reads`() {
+        val framer = AacpStreamFramer()
+        val ancPacket = AacpCodec.encodeListeningMode(ListeningMode.ADAPTIVE)
+        val part1 = ancPacket.copyOfRange(0, 7)
+        val part2 = ancPacket.copyOfRange(7, 11)
+
+        assertTrue(framer.feed(part1).isEmpty())
+        val frames = framer.feed(part2)
+        assertEquals(1, frames.size)
+        assertArrayEquals(ancPacket, frames[0])
+    }
+
+    @Test
+    fun `stream framer reassembles fragmented 0x0004 battery and 0x0031 magic key packets across arbitrary chunks`() {
+        val framer = AacpStreamFramer()
+        val batteryPacket = byteArrayOf(
+            0x04, 0x00, 0x04, 0x00, 0x04, 0x00, 0x03,
+            0x02, 0x01, 0x64, 0x02, 0x01, // Right 100% discharging
+            0x04, 0x01, 0x63, 0x01, 0x01, // Left 99% charging
+            0x08, 0x01, 0x11, 0x02, 0x01, // Case 17% discharging
+        )
+        val irk = ByteArray(16) { (it + 0x10).toByte() }
+        val enc = ByteArray(16) { (it + 0xA0).toByte() }
+        val keysPacket = byteArrayOf(
+            0x04, 0x00, 0x04, 0x00, 0x31, 0x00, 0x02,
+            0x01, 0x00, 0x10, 0x00,
+        ) + irk + byteArrayOf(0x04, 0x00, 0x10, 0x00) + enc
+
+        val stream = batteryPacket + keysPacket
+        val collected = mutableListOf<ByteArray>()
+        var offset = 0
+        val chunkSizes = intArrayOf(3, 4, 5, 2, 7, 11, 6, 13, 19)
+        var step = 0
+        while (offset < stream.size) {
+            val len = chunkSizes[step % chunkSizes.size].coerceAtMost(stream.size - offset)
+            collected += framer.feed(stream.copyOfRange(offset, offset + len))
+            offset += len
+            step++
+        }
+
+        assertEquals(2, collected.size)
+        assertArrayEquals(batteryPacket, collected[0])
+        assertArrayEquals(keysPacket, collected[1])
+
+        val batEv = AacpCodec.decodeNotification(collected[0]) as AacpEvent.BatteryReport
+        assertEquals(99, batEv.battery.leftPercent)
+        assertTrue(batEv.battery.leftCharging)
+        assertEquals(100, batEv.battery.rightPercent)
+        assertFalse(batEv.battery.rightCharging)
+        assertEquals(17, batEv.battery.casePercent)
+
+        val keysEv = AacpCodec.decodeNotification(collected[1]) as AacpEvent.KeysReceived
+        assertArrayEquals(irk, keysEv.keys.irk)
+        assertArrayEquals(enc, keysEv.keys.encKey)
+    }
+
+    @Test
+    fun `AacpCodec decodes NUL-delimited 0x001D DeviceInfo and encodes 0x001A Rename`() {
+        val deviceInfoPayload = byteArrayOf(0x04, 0x00, 0x04, 0x00, 0x1D, 0x00) +
+            "AirPods Pro\u0000A3047\u00009A348\u0000".toByteArray(Charsets.ISO_8859_1)
+        val info = AacpCodec.decodeNotification(deviceInfoPayload) as AacpEvent.DeviceInfoReceived
+        assertEquals("A3047", info.model)
+        assertEquals("9A348", info.firmware)
+
+        val renameFrame = AacpCodec.encodeRename("OnePlus Pods")
+        assertEquals(0x1A.toByte(), renameFrame[4])
+        assertEquals(12.toByte(), renameFrame[7])
+        assertEquals("OnePlus Pods", String(renameFrame.copyOfRange(9, renameFrame.size), Charsets.UTF_8))
+    }
+
+    @Test
+    fun `BleCrypto verifies valid Apple reversed-IRK RPA and rejects stranger MAC`() {
+        val irk = ByteArray(16) { (it + 0x11).toByte() }
+        val prand = byteArrayOf(0x5A, 0x12, 0x34)
+        val validRpa = BleCrypto.generateRpa(prand, irk)
+
+        assertTrue(BleCrypto.verifyRpa(validRpa, irk))
+        assertFalse(BleCrypto.verifyRpa("5A:12:34:00:00:00", irk))
+    }
+
+    @Test
+    fun `BleContinuityParser decrypts 1 percent ENC payload, maps primary-is-left bit 5, and handles flipped pods`() {
+        val myIrk = ByteArray(16) { (it + 1).toByte() }
+        val encKey = ByteArray(16) { (0x40 + it).toByte() }
+        val myRpa = BleCrypto.generateRpa(byteArrayOf(0x61, 0x22, 0x33), myIrk)
+        val strangerRpa = BleCrypto.generateRpa(byteArrayOf(0x61, 0x22, 0x33), ByteArray(16) { 0x7F })
+
+        // Golden plaintext layout: plain[1]=0xE3 (99% charging primary), plain[2]=0xE2 (98% charging secondary), plain[3]=0x32 (50% discharging case)
+        val goldenPlain = byteArrayOf(
+            0x14, 0xE3.toByte(), 0xE2.toByte(), 0x32,
+            0x0D, 0x2D, 0x73, 0xC2.toByte(),
+            0x05, 0x5B, 0x00, 0x03,
+            0xF2.toByte(), 0xB2.toByte(), 0xCB.toByte(), 0x4B,
+        )
+        val encryptedTail = BleCrypto.encryptProximityPayload(goldenPlain, encKey)
+
+        // Status 0x64: bit 6 (primary in case) + bit 5 (primary is Left) + bit 2 (both in case)
+        // Pods byte 0xAA: low=10 (100% primary), high=10 (100% secondary); Case byte 0x35: L/R charging, case=50%
+        // Lid byte 0x01: bit 3 == 0 -> lidOpen = true (reliable because bothInCase/primaryInCase)
+        val headerLeftPrimary = byteArrayOf(
+            0x07, 0x19, 0x01,
+            0x20, 0x24, // AirPods Pro 2 USB-C
+            0x64,
+            0xAA.toByte(),
+            0x35,
+            0x01,
+            0x00, 0x00,
+        )
+        val fullLeftPrimary = headerLeftPrimary + encryptedTail
+
+        val decodedLeftPrimary = BleContinuityParser.parseAdvertisement(fullLeftPrimary, myRpa, myIrk, encKey)
+        assertNotNull(decodedLeftPrimary)
+        assertTrue(decodedLeftPrimary!!.verifiedByIrk)
+        assertTrue(decodedLeftPrimary.preciseBattery)
+        assertTrue(decodedLeftPrimary.lidStateReliable)
+        assertTrue(decodedLeftPrimary.lidOpen)
+        assertEquals(99, decodedLeftPrimary.battery.leftPercent)
+        assertEquals(98, decodedLeftPrimary.battery.rightPercent)
+        assertEquals(50, decodedLeftPrimary.battery.casePercent)
+        assertTrue(decodedLeftPrimary.battery.leftCharging)
+        assertTrue(decodedLeftPrimary.battery.rightCharging)
+        assertFalse(decodedLeftPrimary.battery.caseCharging)
+
+        // Flip primaryIsLeft (bit 5 = 0 -> primary is Right, status = 0x44)
+        val fullRightPrimary = fullLeftPrimary.copyOf().apply { this[5] = 0x44 }
+        val decodedRightPrimary = BleContinuityParser.parseAdvertisement(fullRightPrimary, myRpa, myIrk, encKey)
+        assertNotNull(decodedRightPrimary)
+        assertTrue(decodedRightPrimary!!.preciseBattery)
+        assertEquals(98, decodedRightPrimary.battery.leftPercent)
+        assertEquals(99, decodedRightPrimary.battery.rightPercent)
+        assertEquals(50, decodedRightPrimary.battery.casePercent)
+
+        // Wrong ENC key falls back cleanly to 10% cleartext nibbles instead of garbage
+        val wrongKey = ByteArray(16) { 0x55 }
+        val fallback = BleContinuityParser.parseAdvertisement(fullLeftPrimary, myRpa, myIrk, wrongKey)
+        assertNotNull(fallback)
+        assertFalse(fallback!!.preciseBattery)
+        assertEquals(100, fallback.battery.leftPercent)
+        assertEquals(100, fallback.battery.rightPercent)
+        assertEquals(50, fallback.battery.casePercent)
+
+        // Stranger RPA rejected when IRK is stored
+        assertNull(BleContinuityParser.parseAdvertisement(fullLeftPrimary, strangerRpa, myIrk, encKey))
+
+        // Multi-TLV Continuity frame: prefix an unrelated TLV (type 0x10, len 0x03) before 0x07
+        val multiTlv = byteArrayOf(0x10, 0x03, 0x01, 0x02, 0x03) + fullLeftPrimary
+        val fromMultiTlv = BleContinuityParser.parseAdvertisement(multiTlv, myRpa, myIrk, encKey)
+        assertNotNull(fromMultiTlv)
+        assertEquals(99, fromMultiTlv!!.battery.leftPercent)
+    }
+
+    @Test
+    fun `BleContinuityParser handles 0x7F absent component and unreliable out-of-case lid state`() {
+        val myIrk = ByteArray(16) { (it + 3).toByte() }
+        val encKey = ByteArray(16) { (0x20 + it).toByte() }
+        val myRpa = BleCrypto.generateRpa(byteArrayOf(0x52, 0x44, 0x55), myIrk)
+
+        // Primary = 84% discharging, Secondary = 81% discharging, Case = 0x7F (absent while wearing both buds)
+        val plain = ByteArray(16).apply {
+            this[1] = 84.toByte()
+            this[2] = 81.toByte()
+            this[3] = 0x7F
+        }
+        val encTail = BleCrypto.encryptProximityPayload(plain, encKey)
+
+        // Status 0x2A: primaryIsLeft (bit 5) + primary in-ear (bit 1) + secondary in-ear (bit 3); neither in case -> lidStateReliable = false
+        val pkt = byteArrayOf(
+            0x07, 0x19, 0x01,
+            0x20, 0x14, // AirPods Pro 2 Lightning
+            0x2A,
+            0x88.toByte(), // primary=80%, secondary=80%
+            0x0F,          // case=0xF (unknown), not charging
+            0x00,          // bit 3 == 0 (would look "open" if unreliable guard were missing!)
+            0x00, 0x00,
+        ) + encTail
+
+        val report = BleContinuityParser.parseAdvertisement(pkt, myRpa, myIrk, encKey)
+        assertNotNull(report)
+        assertTrue(report!!.preciseBattery)
+        assertEquals(84, report.battery.leftPercent)
+        assertEquals(81, report.battery.rightPercent)
+        assertNull(report.battery.casePercent)
+        assertFalse(report.lidStateReliable)
+        assertFalse(report.lidOpen)
+        assertTrue(report.leftInEar)
+        assertTrue(report.rightInEar)
+    }
+
+    @Test
+    fun `PopupTriggerEngine enforces IRK ownership, lidStateReliable, lid-open edge, cooldown, and screen-off guard`() {
+        val engine = PopupTriggerEngine(cooldownMs = 12_000L, absenceResetMs = 15_000L)
+        val prefs = AppPreferences(popupStyle = PopupStyle.BOTTOM_SHEET, suppressPopupWhenScreenOff = true)
+
+        val unverified = BleProximityReport(0x2024, BatteryState(90, 90, 80), lidOpen = true, verifiedByIrk = false)
+        assertFalse(engine.onBleReport(unverified, nowMs = 1_000L, screenInteractive = true, prefs = prefs))
+
+        // Unreliable out-of-case advertisement must NEVER fire phantom popup even if lidOpen=true
+        val unreliablePocketAd = BleProximityReport(
+            modelId = 0x2024,
+            battery = BatteryState(90, 90, null),
+            lidOpen = true,
+            verifiedByIrk = true,
+            lidStateReliable = false,
+        )
+        assertFalse(engine.onBleReport(unreliablePocketAd, nowMs = 1_500L, screenInteractive = true, prefs = prefs))
+
+        val verifiedClosed = BleProximityReport(0x2024, BatteryState(90, 90, 80), lidOpen = false, verifiedByIrk = true, lidStateReliable = true)
+        val verifiedOpen = verifiedClosed.copy(lidOpen = true)
+
+        // Screen off -> suppressed
+        assertFalse(engine.onBleReport(verifiedOpen, nowMs = 2_000L, screenInteractive = false, prefs = prefs))
+
+        // Closed -> Open edge with screen on -> fires once
+        assertFalse(engine.onBleReport(verifiedClosed, nowMs = 3_000L, screenInteractive = true, prefs = prefs))
+        assertTrue(engine.onBleReport(verifiedOpen, nowMs = 4_000L, screenInteractive = true, prefs = prefs))
+
+        // Staying open within cooldown -> suppressed
+        assertFalse(engine.onBleReport(verifiedOpen, nowMs = 6_000L, screenInteractive = true, prefs = prefs))
+
+        // Close and reopen after cooldown -> fires again
+        assertFalse(engine.onBleReport(verifiedClosed, nowMs = 17_000L, screenInteractive = true, prefs = prefs))
+        assertTrue(engine.onBleReport(verifiedOpen, nowMs = 18_000L, screenInteractive = true, prefs = prefs))
+    }
+
+    @Test
+    fun `Conversational Awareness speech opcode 0x004B decodes speaking and ended`() {
+        val speakingFrame = byteArrayOf(0x04, 0x00, 0x04, 0x00, 0x4B, 0x00, 0x02, 0x00, 0x01, 0x01)
+        val endedFrame = byteArrayOf(0x04, 0x00, 0x04, 0x00, 0x4B, 0x00, 0x02, 0x00, 0x01, 0x09)
+
+        val ev1 = AacpCodec.decodeNotification(speakingFrame) as AacpEvent.ConversationalSpeechChanged
+        val ev2 = AacpCodec.decodeNotification(endedFrame) as AacpEvent.ConversationalSpeechChanged
+        assertTrue(ev1.speaking)
+        assertFalse(ev2.speaking)
+    }
+
+    @Test
+    fun `ListeningMode cycle respects 0x1A bitmask`() {
+        val ancAndTransMask = ListeningMode.ANC.cycleBit or ListeningMode.TRANSPARENCY.cycleBit
+        assertEquals(ListeningMode.TRANSPARENCY, ListeningMode.ANC.nextCycleMode(ancAndTransMask))
+        assertEquals(ListeningMode.ANC, ListeningMode.TRANSPARENCY.nextCycleMode(ancAndTransMask))
+    }
+
+    @Test
+    fun `StateReducer updates v0_4 stem, timing, call controls, and clears clickHoldNotice from confirmed events`() {
+        val clickHoldPkt = AacpCodec.encodeClickHoldMode(
+            right = ClickHoldAction.VOICE_ASSISTANT,
+            left = ClickHoldAction.NOISE_CONTROL,
+        )
+        assertArrayEquals(
+            byteArrayOf(0x04, 0x00, 0x04, 0x00, 0x09, 0x00, 0x16, 0x05, 0x01, 0x00, 0x00),
+            clickHoldPkt,
+        )
+        assertEquals(0x01.toByte(), AacpCodec.encodePressSpeed(PressSpeed.SLOWER)[7])
+        assertEquals(0x02.toByte(), AacpCodec.encodeHoldDuration(HoldDuration.SHORTEST)[7])
+        assertEquals(0x01.toByte(), AacpCodec.encodeVolumeSwipeSpeed(VolumeSwipeSpeed.LONGER)[7])
+        assertEquals(0x03.toByte(), AacpCodec.encodeCallControlMode(CallControlMode.MUTE_TWICE_END_ONCE)[7])
+
+        var state = AirPodsState(clickHoldNotice = "No confirmation echo")
+        state = StateReducer.reduce(state, AacpCodec.decodeNotification(clickHoldPkt))
+        state = StateReducer.reduce(state, AacpCodec.decodeNotification(AacpCodec.encodePressSpeed(PressSpeed.SLOWER)))
+        state = StateReducer.reduce(state, AacpCodec.decodeNotification(AacpCodec.encodeHoldDuration(HoldDuration.SHORTEST)))
+        state = StateReducer.reduce(state, AacpCodec.decodeNotification(AacpCodec.encodeVolumeSwipeSpeed(VolumeSwipeSpeed.LONGER)))
+        state = StateReducer.reduce(state, AacpCodec.decodeNotification(AacpCodec.encodeCallControlMode(CallControlMode.MUTE_TWICE_END_ONCE)))
+        state = StateReducer.reduce(state, AacpEvent.ControlStateChanged(AacpCodec.CMD_LISTENING_MODE, ListeningMode.ANC.wireValue, 0))
+        state = StateReducer.reduce(state, AacpEvent.ControlStateChanged(AacpCodec.CMD_MIC_MODE, MicSelection.LEFT_ONLY.wireValue, 0))
+        state = StateReducer.reduce(state, AacpEvent.ControlStateChanged(AacpCodec.CMD_CHIME_VOLUME, 65.toByte(), 0))
+
+        assertNull(state.clickHoldNotice)
+        assertEquals(ClickHoldAction.VOICE_ASSISTANT, state.features.rightClickHoldAction)
+        assertEquals(ClickHoldAction.NOISE_CONTROL, state.features.leftClickHoldAction)
+        assertEquals(PressSpeed.SLOWER, state.features.pressSpeed)
+        assertEquals(HoldDuration.SHORTEST, state.features.holdDuration)
+        assertEquals(VolumeSwipeSpeed.LONGER, state.features.volumeSwipeSpeed)
+        assertEquals(CallControlMode.MUTE_TWICE_END_ONCE, state.features.callControlMode)
+        assertEquals(ListeningMode.ANC, state.listeningMode)
+        assertEquals(MicSelection.LEFT_ONLY, state.features.micSelection)
+        assertEquals(65, state.features.toneVolume)
+    }
+
+    @Test
+    fun `BatteryAlertEngine seeds silently and enforces hysteresis for low battery and full charge transitions`() {
+        val engine = BatteryAlertEngine(lowThresholdPercent = 15, lowResetPercent = 25, fullResetPercent = 95)
+
+        // Initial morning case-open observation at 100% charging must NOT spam FullyCharged
+        assertTrue(
+            engine.evaluate(
+                BatteryState(leftPercent = 100, rightPercent = 99, casePercent = 30, leftCharging = true, rightCharging = true),
+                alertsEnabled = true,
+            ).isEmpty()
+        )
+
+        // Right transitions 99% -> 100% while charging -> fires once; Case drops 30% -> 14% discharging -> fires once
+        val alerts1 = engine.evaluate(
+            BatteryState(leftPercent = 100, rightPercent = 100, casePercent = 14, leftCharging = true, rightCharging = true),
+            alertsEnabled = true,
+        )
+        assertEquals(2, alerts1.size)
+        assertTrue(alerts1.contains(BatteryAlert.FullyCharged(BatteryComponent.RIGHT)))
+        assertTrue(alerts1.contains(BatteryAlert.LowBattery(BatteryComponent.CASE, 14)))
+
+        // Duplicate readings stay suppressed
+        assertTrue(
+            engine.evaluate(
+                BatteryState(leftPercent = 100, rightPercent = 100, casePercent = 13, leftCharging = true, rightCharging = true),
+                alertsEnabled = true,
+            ).isEmpty()
+        )
+
+        // Re-arm after recovery (case >= 25%, right drops <= 95% and unplugged)
+        assertTrue(
+            engine.evaluate(
+                BatteryState(leftPercent = 94, rightPercent = 94, casePercent = 28, leftCharging = false, rightCharging = false),
+                alertsEnabled = true,
+            ).isEmpty()
+        )
+
+        // Subsequent transition triggers again
+        val alerts2 = engine.evaluate(
+            BatteryState(leftPercent = 94, rightPercent = 100, casePercent = 15, leftCharging = false, rightCharging = true),
+            alertsEnabled = true,
+        )
+        assertEquals(2, alerts2.size)
+        assertTrue(alerts2.contains(BatteryAlert.FullyCharged(BatteryComponent.RIGHT)))
+        assertTrue(alerts2.contains(BatteryAlert.LowBattery(BatteryComponent.CASE, 15)))
+    }
+
+    @Test
+    fun `conversation boost IEEE-754 float matches golden bytes`() {
+        assertArrayEquals(byteArrayOf(0x00, 0x00, 0x80.toByte(), 0x3F), HearingAidCodec.encodeConversationBoostFloat(true))
+        assertArrayEquals(byteArrayOf(0x00, 0x00, 0x00, 0x00), HearingAidCodec.encodeConversationBoostFloat(false))
+        assertEquals(1.0f, HearingAidCodec.decodeLeFloat(HearingAidCodec.encodeConversationBoostFloat(true)))
+    }
+}

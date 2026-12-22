@@ -1,0 +1,632 @@
+package com.hcw7882.airpodsconnect
+
+import android.Manifest
+import android.content.Intent
+import android.net.Uri
+import android.os.Bundle
+import android.provider.Settings
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.unit.dp
+import com.hcw7882.airpodsconnect.protocol.*
+import com.hcw7882.airpodsconnect.service.AirPodsForegroundService
+import com.hcw7882.airpodsconnect.service.AirPodsServiceBus
+import com.hcw7882.airpodsconnect.storage.AppPreferencesStore
+import com.hcw7882.airpodsconnect.transport.OnePlusDiagnostics
+import com.hcw7882.airpodsconnect.transport.OplusConflictDetector
+import com.hcw7882.airpodsconnect.transport.OverlayStatus
+import kotlinx.coroutines.launch
+
+class MainActivity : ComponentActivity() {
+
+    private val prefsStore by lazy { AppPreferencesStore(this) }
+
+    private val permissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { granted ->
+        if (granted[Manifest.permission.BLUETOOTH_CONNECT] == true) {
+            AirPodsForegroundService.startAndConnect(this)
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        // Hydrate persisted preferences even when AirPodsForegroundService is not yet running
+        if (!AirPodsServiceBus.state.value.serviceRunning) {
+            val savedPrefs = prefsStore.load()
+            AirPodsServiceBus.updateState { it.copy(preferences = savedPrefs) }
+        }
+
+        permissionLauncher.launch(
+            arrayOf(
+                Manifest.permission.BLUETOOTH_CONNECT,
+                Manifest.permission.BLUETOOTH_SCAN,
+                Manifest.permission.POST_NOTIFICATIONS,
+            )
+        )
+
+        setContent {
+            MaterialTheme(colorScheme = darkColorScheme()) {
+                val state by AirPodsServiceBus.state.collectAsState()
+                val traces by AirPodsServiceBus.traces.collectAsState()
+                var diagnostics by remember { mutableStateOf(OplusConflictDetector.inspect(this)) }
+                var attOutput by remember { mutableStateOf<String?>(null) }
+                var showRenameDialog by remember { mutableStateOf(false) }
+                val uiScope = rememberCoroutineScope()
+
+                if (showRenameDialog) {
+                    RenameAirPodsDialog(
+                        currentName = state.deviceName,
+                        onDismiss = { showRenameDialog = false },
+                        onConfirm = { newName ->
+                            AirPodsServiceBus.commandHandler?.renameAirPods(newName)
+                            showRenameDialog = false
+                        },
+                    )
+                }
+
+                AirPodsDashboardScreen(
+                    state = state,
+                    traces = traces,
+                    diagnostics = diagnostics,
+                    attOutput = attOutput,
+                    onRefreshDiagnostics = { diagnostics = OplusConflictDetector.inspect(this) },
+                    onOpenBatterySettings = { openBatteryOptimizationSettings() },
+                    onOpenOverlaySettings = { openOverlayPermissionSettings() },
+                    onStartOrConnect = { AirPodsForegroundService.startAndConnect(this) },
+                    onReleaseAcl = { AirPodsServiceBus.commandHandler?.disconnectAndReleaseAcl() },
+                    onOpenRenameDialog = { showRenameDialog = true },
+                    onSelectMode = { AirPodsServiceBus.commandHandler?.setListeningMode(it) },
+                    onToggleFeature = { cmd, enabled -> AirPodsServiceBus.commandHandler?.setFeatureToggle(cmd, enabled) },
+                    onAutoAncChange = { AirPodsServiceBus.commandHandler?.setAutoAncStrength(it) },
+                    onToneVolumeChange = { AirPodsServiceBus.commandHandler?.setToneVolume(it) },
+                    onMicSelectionChange = { AirPodsServiceBus.commandHandler?.setMicSelection(it) },
+                    onCycleMaskToggle = { bit ->
+                        val nextMask = state.features.listeningModeCycleMask xor bit
+                        if (nextMask != 0) AirPodsServiceBus.commandHandler?.setListeningModeCycleMask(nextMask)
+                    },
+                    onClickHoldChange = { right, left ->
+                        AirPodsServiceBus.commandHandler?.setClickHoldMode(right, left)
+                    },
+                    onPressSpeedChange = { AirPodsServiceBus.commandHandler?.setPressSpeed(it) },
+                    onHoldDurationChange = { AirPodsServiceBus.commandHandler?.setHoldDuration(it) },
+                    onVolumeSwipeSpeedChange = { AirPodsServiceBus.commandHandler?.setVolumeSwipeSpeed(it) },
+                    onCallControlModeChange = { AirPodsServiceBus.commandHandler?.setCallControlMode(it) },
+                    onUpdatePreferences = { updated ->
+                        // Persist directly so preference edits work even when the foreground service is stopped
+                        prefsStore.save(updated)
+                        AirPodsServiceBus.updateState { it.copy(preferences = updated) }
+                        AirPodsServiceBus.commandHandler?.updatePreferences(updated)
+                    },
+                    onPreviewPopup = { AirPodsServiceBus.commandHandler?.previewPopup(it) },
+                    onReadAtt = { handle ->
+                        uiScope.launch {
+                            attOutput = "Reading ${handle.label} (0x${handle.handle.toString(16)})..."
+                            val res = AirPodsServiceBus.commandHandler?.readAttHandle(handle)
+                                ?: Result.failure(IllegalStateException("Service not running"))
+                            attOutput = res.fold(
+                                onSuccess = { "${handle.label}: ${it.toHexString()}" },
+                                onFailure = { "ATT Error: ${it.message}" },
+                            )
+                        }
+                    },
+                    onClearTraces = { AirPodsServiceBus.clearTraces() },
+                )
+            }
+        }
+    }
+
+    private fun openBatteryOptimizationSettings() {
+        runCatching {
+            startActivity(
+                Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                    data = Uri.parse("package:$packageName")
+                }
+            )
+        }
+    }
+
+    private fun openOverlayPermissionSettings() {
+        runCatching {
+            startActivity(
+                Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))
+            )
+        }
+    }
+}
+
+@Composable
+private fun RenameAirPodsDialog(
+    currentName: String,
+    onDismiss: () -> Unit,
+    onConfirm: (String) -> Unit,
+) {
+    var draft by remember(currentName) { mutableStateOf(currentName) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Rename AirPods (0x001A)") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    "Sends UTF-8 rename packet (opcode 0x001A, max 32 bytes). Reconnect to verify Bluetooth name refresh.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                OutlinedTextField(
+                    value = draft,
+                    onValueChange = { if (it.length <= 32) draft = it },
+                    singleLine = true,
+                    label = { Text("AirPods Name") },
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onConfirm(draft) },
+                enabled = draft.isNotBlank(),
+            ) { Text("Send") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        },
+    )
+}
+
+@Composable
+private fun AirPodsDashboardScreen(
+    state: AirPodsState,
+    traces: List<TraceEntry>,
+    diagnostics: OnePlusDiagnostics,
+    attOutput: String?,
+    onRefreshDiagnostics: () -> Unit,
+    onOpenBatterySettings: () -> Unit,
+    onOpenOverlaySettings: () -> Unit,
+    onStartOrConnect: () -> Unit,
+    onReleaseAcl: () -> Unit,
+    onOpenRenameDialog: () -> Unit,
+    onSelectMode: (ListeningMode) -> Unit,
+    onToggleFeature: (Byte, Boolean) -> Unit,
+    onAutoAncChange: (Int) -> Unit,
+    onToneVolumeChange: (Int) -> Unit,
+    onMicSelectionChange: (MicSelection) -> Unit,
+    onCycleMaskToggle: (Int) -> Unit,
+    onClickHoldChange: (right: ClickHoldAction, left: ClickHoldAction) -> Unit,
+    onPressSpeedChange: (PressSpeed) -> Unit,
+    onHoldDurationChange: (HoldDuration) -> Unit,
+    onVolumeSwipeSpeedChange: (VolumeSwipeSpeed) -> Unit,
+    onCallControlModeChange: (CallControlMode) -> Unit,
+    onUpdatePreferences: (AppPreferences) -> Unit,
+    onPreviewPopup: (PopupStyle) -> Unit,
+    onReadAtt: (AttHandle) -> Unit,
+    onClearTraces: () -> Unit,
+) {
+    Surface(modifier = Modifier.fillMaxSize()) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .verticalScroll(rememberScrollState())
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            // Header
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Text(state.deviceName, style = MaterialTheme.typography.headlineSmall)
+                        if (state.isAacpConnected) {
+                            TextButton(
+                                onClick = onOpenRenameDialog,
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                            ) { Text("Rename", style = MaterialTheme.typography.labelMedium) }
+                        }
+                    }
+                    val fw = state.firmwareVersion?.let { " · FW $it" } ?: ""
+                    val statusLabel = when (state.connectionSource) {
+                        ConnectionSource.AACP_ACTIVE -> "Connected · AACP 0x1001$fw"
+                        ConnectionSource.BLE_PASSIVE -> when {
+                            state.bleVerifiedByIrk && state.bleBatteryPrecise -> "BLE Idle · IRK + 1% ENC"
+                            state.bleVerifiedByIrk -> "BLE Idle · IRK Verified (10%)"
+                            else -> "BLE Nearby (Unverified)"
+                        }
+                        ConnectionSource.NONE -> if (state.serviceRunning) "Service Listening..." else "Service Stopped"
+                    }
+                    Text(
+                        statusLabel,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = if (state.isAacpConnected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline,
+                    )
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(onClick = onStartOrConnect) {
+                        Text(if (state.isAacpConnected) "Reconnect" else "Connect")
+                    }
+                    if (state.isAacpConnected) {
+                        OutlinedButton(onClick = onReleaseAcl) { Text("Release") }
+                    }
+                }
+            }
+
+            // OnePlus 15 Readiness Banners
+            if (diagnostics.overlayStatus == OverlayStatus.ENABLED_CONFLICT) {
+                Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)) {
+                    Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text("OPlus Bluetooth Overlay Conflict Active", style = MaterialTheme.typography.titleSmall)
+                        Text(
+                            OplusConflictDetector.DISABLE_OVERLAY_CMD,
+                            style = MaterialTheme.typography.bodySmall,
+                            fontFamily = FontFamily.Monospace,
+                        )
+                        TextButton(onClick = onRefreshDiagnostics) { Text("Re-check") }
+                    }
+                }
+            }
+
+            if (!diagnostics.canDrawOverlays) {
+                ElevatedCard {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(12.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("Grant Display Over Other Apps to enable Case-Open & Dynamic Island popups.", Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
+                        TextButton(onClick = onOpenOverlaySettings) { Text("Enable") }
+                    }
+                }
+            }
+
+            if (!diagnostics.ignoringBatteryOptimizations) {
+                ElevatedCard {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(12.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("Disable OnePlus battery optimization for stable background ANC & popups.", Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
+                        TextButton(onClick = onOpenBatterySettings) { Text("Allow") }
+                    }
+                }
+            }
+
+            // Resolved Left / Right / Case Battery & Ear Detection Cards
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                BatteryCard("Left", state.battery.leftPercent, state.battery.leftCharging, state.earState.left.label, Modifier.weight(1f))
+                BatteryCard("Right", state.battery.rightPercent, state.battery.rightCharging, state.earState.right.label, Modifier.weight(1f))
+                BatteryCard("Case", state.battery.casePercent, state.battery.caseCharging, if (state.lidOpen) "Open" else "Closed", Modifier.weight(1f))
+            }
+
+            // Noise Control
+            Text("Noise Control", style = MaterialTheme.typography.titleMedium)
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                ListeningMode.entries.forEach { mode ->
+                    FilterChip(
+                        selected = state.listeningMode == mode,
+                        onClick = { onSelectMode(mode) },
+                        enabled = state.isAacpConnected,
+                        label = { Text(mode.label, maxLines = 1) },
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+
+            // Stem Press-and-Hold Cycle Mask (0x1A)
+            Text("Stem Cycle Modes (0x1A)", style = MaterialTheme.typography.titleSmall)
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                ListeningMode.entries.forEach { mode ->
+                    val included = (state.features.listeningModeCycleMask and mode.cycleBit) != 0
+                    FilterChip(
+                        selected = included,
+                        onClick = { onCycleMaskToggle(mode.cycleBit) },
+                        enabled = state.isAacpConnected,
+                        label = { Text(mode.label, maxLines = 1) },
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+
+            // Pop-Up Overlay & Smart Alerts Preferences
+            HorizontalDivider()
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("Pop-Up Window & Alerts", style = MaterialTheme.typography.titleMedium)
+                TextButton(
+                    onClick = { onPreviewPopup(state.preferences.popupStyle) },
+                    enabled = diagnostics.canDrawOverlays && state.preferences.popupStyle != PopupStyle.OFF && state.serviceRunning,
+                ) { Text("Preview") }
+            }
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                PopupStyle.entries.forEach { style ->
+                    FilterChip(
+                        selected = state.preferences.popupStyle == style,
+                        onClick = { onUpdatePreferences(state.preferences.copy(popupStyle = style)) },
+                        label = { Text(style.label.split(" ").first(), maxLines = 1) },
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+            FeatureToggle(
+                "Suppress Pop-Up When Screen Is Off",
+                state.preferences.suppressPopupWhenScreenOff,
+                enabled = true,
+            ) { onUpdatePreferences(state.preferences.copy(suppressPopupWhenScreenOff = it)) }
+            FeatureToggle(
+                "Smart Battery Alerts (Low <=15% / Full 100%)",
+                state.preferences.batteryAlertsEnabled,
+                enabled = true,
+            ) { onUpdatePreferences(state.preferences.copy(batteryAlertsEnabled = it)) }
+
+            // AirPods Pro 2 Controls (Confirmation-Driven)
+            HorizontalDivider()
+            Text("AirPods Pro 2 Controls", style = MaterialTheme.typography.titleMedium)
+            FeatureToggle("Conversational Awareness", state.features.conversationalAwareness, state.isAacpConnected) {
+                onToggleFeature(AacpCodec.CMD_CONVERSATION_DETECT, it)
+            }
+            FeatureToggle("CA Auto Media Volume Ducking", state.preferences.conversationalDuckingEnabled, true) {
+                onUpdatePreferences(state.preferences.copy(conversationalDuckingEnabled = it))
+            }
+            FeatureToggle("Personalized Volume", state.features.adaptiveVolume, state.isAacpConnected) {
+                onToggleFeature(AacpCodec.CMD_ADAPTIVE_VOLUME, it)
+            }
+            FeatureToggle("Volume Swipe", state.features.volumeSwipeEnabled, state.isAacpConnected) {
+                onToggleFeature(AacpCodec.CMD_VOLUME_SWIPE, it)
+            }
+            FeatureToggle("One-Bud ANC", state.features.oneBudAncEnabled, state.isAacpConnected) {
+                onToggleFeature(AacpCodec.CMD_ONE_BUD_ANC, it)
+            }
+            FeatureToggle("Ear Detection (Smart Pause)", state.features.earDetectionEnabled, state.isAacpConnected) {
+                onToggleFeature(AacpCodec.CMD_EAR_DETECTION, it)
+            }
+            FeatureToggle("Privileged Speaker Reroute (Needs KSU Module)", state.preferences.privilegedSpeakerRerouteEnabled, true) {
+                onUpdatePreferences(state.preferences.copy(privilegedSpeakerRerouteEnabled = it))
+            }
+            FeatureToggle("Charging Case Sounds (0x31)", state.features.caseSoundsEnabled, state.isAacpConnected) {
+                onToggleFeature(AacpCodec.CMD_CASE_SOUNDS, it)
+            }
+            FeatureToggle("Allow Off Listening Mode (0x34)", state.features.allowOffOption, state.isAacpConnected) {
+                onToggleFeature(AacpCodec.CMD_ALLOW_OFF_OPTION, it)
+            }
+
+            // Stem & Call Controls (Confirmation-Guarded; Phase 2 btsnoop calibration targets)
+            HorizontalDivider()
+            Text("Stem & Call Controls (Confirmation-Driven)", style = MaterialTheme.typography.titleMedium)
+
+            Text("Left Stem Press-and-Hold (0x16)", style = MaterialTheme.typography.titleSmall)
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                ClickHoldAction.entries.forEach { action ->
+                    FilterChip(
+                        selected = state.features.leftClickHoldAction == action,
+                        onClick = { onClickHoldChange(state.features.rightClickHoldAction, action) },
+                        enabled = state.isAacpConnected,
+                        label = { Text(action.label, maxLines = 1) },
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+
+            Text("Right Stem Press-and-Hold (0x16)", style = MaterialTheme.typography.titleSmall)
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                ClickHoldAction.entries.forEach { action ->
+                    FilterChip(
+                        selected = state.features.rightClickHoldAction == action,
+                        onClick = { onClickHoldChange(action, state.features.leftClickHoldAction) },
+                        enabled = state.isAacpConnected,
+                        label = { Text(action.label, maxLines = 1) },
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+
+            state.clickHoldNotice?.let { notice ->
+                Text(
+                    notice,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.tertiary,
+                )
+            }
+
+            Text("Press Speed (0x17)", style = MaterialTheme.typography.titleSmall)
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                PressSpeed.entries.forEach { speed ->
+                    FilterChip(
+                        selected = state.features.pressSpeed == speed,
+                        onClick = { onPressSpeedChange(speed) },
+                        enabled = state.isAacpConnected,
+                        label = { Text(speed.label, maxLines = 1) },
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+
+            Text("Press-and-Hold Duration (0x18)", style = MaterialTheme.typography.titleSmall)
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                HoldDuration.entries.forEach { duration ->
+                    FilterChip(
+                        selected = state.features.holdDuration == duration,
+                        onClick = { onHoldDurationChange(duration) },
+                        enabled = state.isAacpConnected,
+                        label = { Text(duration.label, maxLines = 1) },
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+
+            Text("Volume Swipe Speed (0x23)", style = MaterialTheme.typography.titleSmall)
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                VolumeSwipeSpeed.entries.forEach { speed ->
+                    FilterChip(
+                        selected = state.features.volumeSwipeSpeed == speed,
+                        onClick = { onVolumeSwipeSpeedChange(speed) },
+                        enabled = state.isAacpConnected,
+                        label = { Text(speed.label, maxLines = 1) },
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+
+            Text("Call Controls (0x24 · Phase 2 btsnoop-calibrated)", style = MaterialTheme.typography.titleSmall)
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                CallControlMode.entries.forEach { mode ->
+                    FilterChip(
+                        selected = state.features.callControlMode == mode,
+                        onClick = { onCallControlModeChange(mode) },
+                        enabled = state.isAacpConnected,
+                        label = { Text(mode.label, maxLines = 1) },
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+
+            // Mic Selection (0x01)
+            Text("Microphone Selection (0x01)", style = MaterialTheme.typography.titleSmall)
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                MicSelection.entries.forEach { mic ->
+                    FilterChip(
+                        selected = state.features.micSelection == mic,
+                        onClick = { onMicSelectionChange(mic) },
+                        enabled = state.isAacpConnected,
+                        label = { Text(mic.label.replace("Always ", ""), maxLines = 1) },
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+
+            // Sliders: Adaptive Noise & Chime Volume
+            var ancSlider by remember(state.features.autoAncStrength) {
+                mutableFloatStateOf(state.features.autoAncStrength.toFloat())
+            }
+            Column {
+                Text("Adaptive Noise Strength: ${ancSlider.toInt()}%", style = MaterialTheme.typography.bodyMedium)
+                Slider(
+                    value = ancSlider,
+                    onValueChange = { ancSlider = it },
+                    onValueChangeFinished = { onAutoAncChange(ancSlider.toInt()) },
+                    valueRange = 0f..100f,
+                    enabled = state.isAacpConnected,
+                )
+            }
+
+            var toneSlider by remember(state.features.toneVolume) {
+                mutableFloatStateOf(state.features.toneVolume.toFloat())
+            }
+            Column {
+                Text("Tone / Chime Volume: ${toneSlider.toInt()}%", style = MaterialTheme.typography.bodyMedium)
+                Slider(
+                    value = toneSlider,
+                    onValueChange = { toneSlider = it },
+                    onValueChangeFinished = { onToneVolumeChange(toneSlider.toInt()) },
+                    valueRange = 15f..100f,
+                    enabled = state.isAacpConnected,
+                )
+            }
+
+            // Handshake Profile Selector (9A348+ v8 vs v2)
+            HorizontalDivider()
+            Text("AACP Handshake Profile", style = MaterialTheme.typography.titleSmall)
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                HandshakeProfile.entries.forEach { prof ->
+                    FilterChip(
+                        selected = state.preferences.handshakeProfile == prof,
+                        onClick = { onUpdatePreferences(state.preferences.copy(handshakeProfile = prof)) },
+                        label = { Text(prof.label.split(" ").first(), maxLines = 1) },
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+
+            // On-Demand ATT Inspector (PSM 0x001f)
+            HorizontalDivider()
+            Text("On-Demand ATT Inspector (PSM 0x001f)", style = MaterialTheme.typography.titleMedium)
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                AttHandle.entries.forEach { handle ->
+                    OutlinedButton(
+                        onClick = { onReadAtt(handle) },
+                        enabled = state.isAacpConnected,
+                        modifier = Modifier.weight(1f),
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp),
+                    ) {
+                        Text(handle.label.split(" ").first(), maxLines = 1)
+                    }
+                }
+            }
+            attOutput?.let {
+                Text(it, style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
+            }
+
+            // Live AACP Trace Viewer
+            HorizontalDivider()
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("Live AACP Trace (${traces.size}) · IRK: ${if (state.hasStoredKeys) "Saved" else "Pending"}", style = MaterialTheme.typography.titleSmall)
+                TextButton(onClick = onClearTraces) { Text("Clear") }
+            }
+            ElevatedCard(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    if (traces.isEmpty()) {
+                        Text("No packets yet. Connect AirPods Pro 2 to capture live AACP traffic.", style = MaterialTheme.typography.bodySmall)
+                    } else {
+                        traces.take(15).forEach { t ->
+                            Text(
+                                "[${t.direction}] ${t.summary}: ${t.hex}",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontFamily = FontFamily.Monospace,
+                            )
+                        }
+                    }
+                }
+            }
+
+            state.lastError?.let { err ->
+                Text("Last Error: $err", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+            }
+        }
+    }
+}
+
+@Composable
+private fun BatteryCard(label: String, percent: Int?, charging: Boolean, sub: String, modifier: Modifier) {
+    ElevatedCard(modifier = modifier) {
+        Column(Modifier.padding(10.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+            Text(label, style = MaterialTheme.typography.labelMedium)
+            Text(
+                text = if (percent != null) "$percent%${if (charging) " ⚡" else ""}" else "--",
+                style = MaterialTheme.typography.titleLarge,
+            )
+            Text(sub, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.outline)
+        }
+    }
+}
+
+@Composable
+private fun FeatureToggle(title: String, checked: Boolean, enabled: Boolean, onCheckedChange: (Boolean) -> Unit) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(title, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.weight(1f))
+        Switch(checked = checked, enabled = enabled, onCheckedChange = onCheckedChange)
+    }
+}
