@@ -24,9 +24,12 @@ keystore.properties
 # Rust / NDK
 target/
 Cargo.lock
+.cxx/
+**/.cxx/
 
 # Captures & Logs (never commit raw HCI logs containing MACs/keys)
 *.log
+*.cfa
 *.pklg
 *.pcap
 *.pcapng

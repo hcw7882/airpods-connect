@@ -11,10 +11,13 @@ import android.media.AudioManager
 import android.media.AudioPlaybackConfiguration
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
+import android.view.KeyEvent
 import com.hcw7882.airpodsconnect.protocol.AirPodsState
 import com.hcw7882.airpodsconnect.protocol.AutoHandoffEngine
 import com.hcw7882.airpodsconnect.protocol.BleProximityReport
+import com.hcw7882.airpodsconnect.protocol.MultipointState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -22,9 +25,10 @@ import kotlinx.coroutines.launch
 import java.util.concurrent.Executors
 
 /**
- * Software Auto-Handoff controller (works on any AirPods firmware without VendorID 0x004C spoofing):
+ * Software Auto-Handoff + Multipoint 0x06 Owns Connection controller:
  * - Pull-on-Play / Pull-on-Call via AudioPlaybackCallback & OnModeChangedListener
- * - Idle Hand-Back timer releasing A2DP/HFP/AACP so paired Apple devices can reclaim audio
+ * - Sends AACP Control Command 0x06 OwnsConnection(true) when local playback/call starts while in-ear
+ * - Sends OwnsConnection(false) on idle hand-back timeout or remote 0x000E claim (+ pauses local media)
  */
 class AutoHandoffController(
     private val context: Context,
@@ -33,9 +37,11 @@ class AutoHandoffController(
     private val findBondedAirPods: () -> BluetoothDevice?,
     private val onPullRequested: (device: BluetoothDevice, trigger: AutoHandoffEngine.HandoffTrigger, privilegedConnected: Boolean) -> Unit,
     private val onIdleReleaseRequested: (idleDurationMs: Long, privilegedDisconnected: Boolean) -> Unit,
+    private val onOwnsConnectionRequested: (owns: Boolean, reason: String) -> Unit = { _, _ -> },
 ) {
     companion object {
         private const val TAG = "AirPodsConnect"
+        private const val CLAIM_COOLDOWN_MS = 3_000L
     }
 
     private val engine = AutoHandoffEngine()
@@ -52,6 +58,8 @@ class AutoHandoffController(
     @Volatile private var lastVerifiedBleSeenMs: Long? = null
     @Volatile private var bleNearbyOrInEar: Boolean = false
     @Volatile private var playbackActiveFromCallback: Boolean = false
+    @Volatile private var wasLocalAudioActive: Boolean = false
+    @Volatile private var lastClaimSentMs: Long = 0L
 
     private val profileListener = object : BluetoothProfile.ServiceListener {
         override fun onServiceConnected(profile: Int, proxy: BluetoothProfile) {
@@ -109,7 +117,28 @@ class AutoHandoffController(
         a2dpProxy = null
         hfpProxy = null
         callbackExecutor.shutdownNow()
+        wasLocalAudioActive = false
+        lastClaimSentMs = 0L
         engine.reset()
+    }
+
+    fun isLocalAudioActive(): Boolean {
+        val mode = audioManager?.mode ?: AudioManager.MODE_NORMAL
+        val isCallActive = mode == AudioManager.MODE_IN_CALL ||
+            mode == AudioManager.MODE_IN_COMMUNICATION ||
+            mode == AudioManager.MODE_RINGTONE
+        val isMediaPlaying = playbackActiveFromCallback || (audioManager?.isMusicActive == true)
+        return isCallActive || isMediaPlaying
+    }
+
+    fun pauseLocalMediaPlayback(): Boolean {
+        val am = audioManager ?: return false
+        if (!am.isMusicActive && !playbackActiveFromCallback) return false
+        val eventTime = SystemClock.uptimeMillis()
+        am.dispatchMediaKeyEvent(KeyEvent(eventTime, eventTime, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PAUSE, 0))
+        am.dispatchMediaKeyEvent(KeyEvent(eventTime, eventTime, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PAUSE, 0))
+        Log.i(TAG, "AutoHandoff: dispatched KEYCODE_MEDIA_PAUSE after remote audio claim")
+        return true
     }
 
     fun onVerifiedBleReport(report: BleProximityReport, nowMs: Long = System.currentTimeMillis()) {
@@ -133,7 +162,21 @@ class AutoHandoffController(
             mode == AudioManager.MODE_IN_COMMUNICATION ||
             mode == AudioManager.MODE_RINGTONE
         val isMediaPlaying = playbackActiveFromCallback || (audioManager?.isMusicActive == true)
+        val isAudioActive = isCallActive || isMediaPlaying
         val isAudioConnectedHere = state.a2dpConnected || state.hfpConnected
+
+        // Claim AACP connection ownership (0x06 = 0x01) when local playback/call starts while AirPods are in-ear
+        val audioJustStarted = !wasLocalAudioActive && isAudioActive
+        wasLocalAudioActive = isAudioActive
+        if (state.isAacpConnected && state.earState.anyInEar && isAudioActive) {
+            val needClaim = audioJustStarted ||
+                (state.multipointState == MultipointState.OTHER_DEVICE_ACTIVE && nowMs - lastClaimSentMs >= CLAIM_COOLDOWN_MS)
+            if (needClaim) {
+                lastClaimSentMs = nowMs
+                val reason = if (isCallActive) "local call started" else "local media playback started"
+                onOwnsConnectionRequested(true, reason)
+            }
+        }
 
         val snapshot = AutoHandoffEngine.HandoffSnapshot(
             nowMs = nowMs,
@@ -158,6 +201,9 @@ class AutoHandoffController(
             }
             is AutoHandoffEngine.HandoffAction.ReleaseIdleAudio -> {
                 idleTimerJob?.cancel()
+                if (state.isAacpConnected) {
+                    onOwnsConnectionRequested(false, "idle timeout (${action.idleDurationMs / 1000}s)")
+                }
                 val disconnected = bondedDevice?.let { disconnectAudioProfiles(it) } ?: false
                 Log.i(TAG, "AutoHandoff: idle release after ${action.idleDurationMs}ms, privilegedDisconnected=$disconnected")
                 onIdleReleaseRequested(action.idleDurationMs, disconnected)

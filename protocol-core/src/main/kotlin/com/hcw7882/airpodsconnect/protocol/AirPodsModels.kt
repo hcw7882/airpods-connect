@@ -286,6 +286,14 @@ data class TraceEntry(
     val hex: String,
 )
 
+data class ConnectedPeer(
+    val macAddress: String,
+    val status0: Int,
+    val status1: Int,
+) {
+    val isActive: Boolean get() = status0 != 0 || status1 != 0
+}
+
 data class AirPodsState(
     val deviceName: String = "AirPods Pro 2",
     val macAddress: String? = null,
@@ -306,6 +314,8 @@ data class AirPodsState(
     val speechDetected: Boolean = false,
     val multipointState: MultipointState = MultipointState.SINGLE_DEVICE,
     val connectedPeerCount: Int = 0,
+    val connectedPeers: List<ConnectedPeer> = emptyList(),
+    val inferredLocalHostMac: String? = null,
     val activeAudioOwnerMac: String? = null,
     val handoffStatus: String? = null,
     val clickHoldNotice: String? = null,
@@ -335,6 +345,12 @@ sealed interface AacpEvent {
     data class ConnectedDevicesChanged(
         val activeDeviceCount: Int,
         val deviceMacs: List<String>,
+        val peers: List<ConnectedPeer> = deviceMacs.map { ConnectedPeer(it, 1, 0) },
+    ) : AacpEvent
+    data class PeerStatusChanged(
+        val statusCode: Int,
+        val peerMac: String? = null,
+        val rawPayload: ByteArray = ByteArray(0),
     ) : AacpEvent
     data class HearingAccommodationReceived(
         val phoneEnabled: Boolean,

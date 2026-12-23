@@ -122,11 +122,25 @@ class AacpStreamFramer(private val maxBufferSize: Int = 8192) {
         return when (opcode) {
             AacpCodec.OPCODE_EAR_DETECTION -> ExpectedLength.Exact(8)
             AacpCodec.OPCODE_CONTROL -> ExpectedLength.Exact(11)
+            AacpCodec.OPCODE_AUDIO_SOURCE_RESP -> ExpectedLength.Exact(13)
             AacpCodec.OPCODE_CONVERSATION_SPEECH -> ExpectedLength.Exact(10)
             AacpCodec.OPCODE_BATTERY -> {
                 if (buf.size < 7) return ExpectedLength.NeedMoreBytes
                 val count = buf[6].toInt() and 0xFF
                 ExpectedLength.Exact(7 + 5 * count)
+            }
+            AacpCodec.OPCODE_CONNECTED_DEVICES -> {
+                if (buf.size < 9) return ExpectedLength.NeedMoreBytes
+                val b6 = buf[6].toInt() and 0xFF
+                val b7 = buf[7].toInt() and 0xFF
+                val b8 = buf[8].toInt() and 0xFF
+                when {
+                    // Live AirPods Pro 2 3-byte header: [01 00 <count>] + 8 * count
+                    b6 == 0x01 && b7 == 0x00 && b8 in 0..8 -> ExpectedLength.Exact(9 + 8 * b8)
+                    // 2-byte header: [00 <count>] + 8 * count
+                    b6 == 0x00 && b7 in 0..8 -> ExpectedLength.Exact(8 + 8 * b7)
+                    else -> ExpectedLength.UnknownOpaque
+                }
             }
             AacpCodec.OPCODE_MAGIC_KEYS_RESP -> computeMagicKeysLength(buf)
             AacpCodec.OPCODE_HEARING_ACCOMMODATION -> {

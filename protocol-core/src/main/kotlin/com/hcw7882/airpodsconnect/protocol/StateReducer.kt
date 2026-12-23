@@ -4,7 +4,15 @@ package com.hcw7882.airpodsconnect.protocol
  * Pure confirmation-driven reducer (invariant: UI never mutates feature state optimistically on write).
  */
 object StateReducer {
-    fun reduce(current: AirPodsState, event: AacpEvent, localHostMac: String? = null): AirPodsState = when (event) {
+    private const val DUMMY_ANDROID_MAC = "02:00:00:00:00:00"
+    private const val ZERO_MAC = "00:00:00:00:00:00"
+
+    fun reduce(
+        current: AirPodsState,
+        event: AacpEvent,
+        localHostMac: String? = null,
+        localAudioActive: Boolean = false,
+    ): AirPodsState = when (event) {
         is AacpEvent.BatteryReport -> current.copy(
             battery = current.battery.copy(
                 leftPercent = when {
@@ -61,20 +69,64 @@ object StateReducer {
         is AacpEvent.ConversationalSpeechChanged -> current.copy(speechDetected = event.speaking)
 
         is AacpEvent.AudioOwnershipChanged -> {
-            val owned = if (localHostMac != null && event.activeSourceMac != null) {
-                event.activeSourceMac.equals(localHostMac, ignoreCase = true)
-            } else {
-                event.ownedByThisDevice
+            val validProvidedMac = localHostMac?.takeIf {
+                it.isNotBlank() && !it.equals(DUMMY_ANDROID_MAC, ignoreCase = true) && !it.equals(ZERO_MAC, ignoreCase = true)
+            }
+            val sourceMac = event.activeSourceMac?.takeIf { !it.equals(ZERO_MAC, ignoreCase = true) }
+
+            // Infer local host MAC when Android restricts BluetoothAdapter.address and local audio is actively playing here
+            val inferredMac = when {
+                validProvidedMac != null -> validProvidedMac
+                current.inferredLocalHostMac != null -> current.inferredLocalHostMac
+                sourceMac != null && localAudioActive && (current.a2dpConnected || current.hfpConnected) -> sourceMac
+                sourceMac != null && current.connectedPeers.size == 1 &&
+                    current.connectedPeers.first().macAddress.equals(sourceMac, ignoreCase = true) -> sourceMac
+                else -> null
+            }
+
+            val nextMultipoint = when {
+                sourceMac == null && event.activeSourceMac != null -> {
+                    // 00:00:00:00:00:00 means no active audio stream
+                    if (current.connectedPeerCount <= 1) MultipointState.SINGLE_DEVICE else current.multipointState
+                }
+                inferredMac != null && sourceMac != null -> {
+                    if (sourceMac.equals(inferredMac, ignoreCase = true)) {
+                        MultipointState.THIS_DEVICE_ACTIVE
+                    } else {
+                        MultipointState.OTHER_DEVICE_ACTIVE
+                    }
+                }
+                else -> {
+                    if (event.ownedByThisDevice) MultipointState.THIS_DEVICE_ACTIVE else MultipointState.OTHER_DEVICE_ACTIVE
+                }
             }
             current.copy(
-                multipointState = if (owned) MultipointState.THIS_DEVICE_ACTIVE else MultipointState.OTHER_DEVICE_ACTIVE,
-                activeAudioOwnerMac = event.activeSourceMac ?: current.activeAudioOwnerMac,
+                multipointState = nextMultipoint,
+                inferredLocalHostMac = inferredMac ?: current.inferredLocalHostMac,
+                activeAudioOwnerMac = sourceMac ?: current.activeAudioOwnerMac,
             )
         }
 
         is AacpEvent.ConnectedDevicesChanged -> {
+            val validProvidedMac = localHostMac?.takeIf {
+                it.isNotBlank() && !it.equals(DUMMY_ANDROID_MAC, ignoreCase = true) && !it.equals(ZERO_MAC, ignoreCase = true)
+            }
+            // When exactly 1 active host is connected and our phone holds AACP/A2DP/HFP, that entry is our local MAC
+            val inferredMac = when {
+                validProvidedMac != null -> validProvidedMac
+                current.inferredLocalHostMac != null -> current.inferredLocalHostMac
+                event.peers.size == 1 && (current.isAacpConnected || current.a2dpConnected || current.hfpConnected) ->
+                    event.peers.first().macAddress
+                event.peers.size == 1 && localAudioActive ->
+                    event.peers.first().macAddress
+                else -> null
+            }
+
             val nextMultipoint = when {
                 event.activeDeviceCount <= 1 && current.multipointState != MultipointState.OTHER_DEVICE_ACTIVE ->
+                    MultipointState.SINGLE_DEVICE
+                event.activeDeviceCount == 1 && inferredMac != null &&
+                    event.peers.firstOrNull()?.macAddress.equals(inferredMac, ignoreCase = true) ->
                     MultipointState.SINGLE_DEVICE
                 event.activeDeviceCount >= 2 && current.multipointState == MultipointState.SINGLE_DEVICE ->
                     if (current.a2dpConnected || current.hfpConnected) {
@@ -86,9 +138,13 @@ object StateReducer {
             }
             current.copy(
                 connectedPeerCount = event.activeDeviceCount,
+                connectedPeers = event.peers,
+                inferredLocalHostMac = inferredMac ?: current.inferredLocalHostMac,
                 multipointState = nextMultipoint,
             )
         }
+
+        is AacpEvent.PeerStatusChanged -> current
 
         is AacpEvent.HearingAccommodationReceived -> {
             val baseConfig = current.features.hearingAidConfig ?: HearingAidConfig()

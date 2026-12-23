@@ -141,8 +141,18 @@ class AirPodsForegroundService : Service(), AirPodsCommandHandler {
             onIdleReleaseRequested = { idleMs, _ ->
                 // Preserve ADR-004: ensure internal suspension is false so ACL releases cleanly
                 sessionManager.setInternalAudioSuspension(false)
-                sessionManager.disconnect(stopAutoReconnect = true)
-                val msg = "Released idle link after ${idleMs / 1000}s"
+                serviceScope.launch {
+                    delay(120)
+                    sessionManager.disconnect(stopAutoReconnect = true)
+                }
+                val msg = "Yielded (0x06=0) & released idle link after ${idleMs / 1000}s"
+                AirPodsServiceBus.updateState { it.copy(handoffStatus = msg) }
+                AirPodsServiceBus.appendTrace("SYS", msg, "")
+            },
+            onOwnsConnectionRequested = { owns, reason ->
+                sessionManager.sendOwnsConnection(owns)
+                val actionLabel = if (owns) "Claimed audio (0x06=1)" else "Yielded audio (0x06=0)"
+                val msg = "$actionLabel: $reason"
                 AirPodsServiceBus.updateState { it.copy(handoffStatus = msg) }
                 AirPodsServiceBus.appendTrace("SYS", msg, "")
             },
@@ -666,13 +676,25 @@ class AirPodsForegroundService : Service(), AirPodsCommandHandler {
         }
 
         val prevMultipoint = AirPodsServiceBus.state.value.multipointState
-        AirPodsServiceBus.updateState { StateReducer.reduce(it, event) }
+        val localAudioActive = autoHandoff.isLocalAudioActive()
+        AirPodsServiceBus.updateState { StateReducer.reduce(it, event, localAudioActive = localAudioActive) }
         val state = AirPodsServiceBus.state.value
 
         if (
             prevMultipoint != MultipointState.OTHER_DEVICE_ACTIVE &&
             state.multipointState == MultipointState.OTHER_DEVICE_ACTIVE
         ) {
+            if (event is AacpEvent.AudioOwnershipChanged) {
+                sessionManager.sendOwnsConnection(false)
+                val paused = autoHandoff.pauseLocalMediaPlayback()
+                val msg = if (paused) {
+                    "Yielded (0x06=0) & paused local media for remote peer"
+                } else {
+                    "Yielded (0x06=0) to remote peer"
+                }
+                AirPodsServiceBus.updateState { it.copy(handoffStatus = msg) }
+                AirPodsServiceBus.appendTrace("SYS", msg, state.activeAudioOwnerMac ?: "")
+            }
             showTakeoverPrompt(state)
         } else if (state.multipointState == MultipointState.THIS_DEVICE_ACTIVE) {
             FastPairBannerNotifier.cancelTakeover(this)

@@ -598,15 +598,15 @@ class ProtocolSuiteTest {
         state = StateReducer.reduce(state, AacpCodec.decodeNotification(routing14This), localHostMac = localMac)
         assertEquals(MultipointState.THIS_DEVICE_ACTIVE, state.multipointState)
 
-        // 0x000E audio source with peer MAC vs localHostMac (case-insensitive)
+        // 0x000E audio source transmits 6-byte host MAC in reversed byte order (e.g. 01 00 EF BE AD DE -> DE:AD:BE:EF:00:01)
         val sourcePeer = byteArrayOf(
             0x04, 0x00, 0x04, 0x00, 0x0E, 0x00,
-            0xDE.toByte(), 0xAD.toByte(), 0xBE.toByte(), 0xEF.toByte(), 0x00, 0x01,
+            0x01, 0x00, 0xEF.toByte(), 0xBE.toByte(), 0xAD.toByte(), 0xDE.toByte(),
             0x00,
         )
         val sourceLocal = byteArrayOf(
             0x04, 0x00, 0x04, 0x00, 0x0E, 0x00,
-            0xAA.toByte(), 0xBB.toByte(), 0xCC.toByte(), 0x11, 0x22, 0x33,
+            0x33, 0x22, 0x11, 0xCC.toByte(), 0xBB.toByte(), 0xAA.toByte(),
             0x01,
         )
         state = StateReducer.reduce(state, AacpCodec.decodeNotification(sourcePeer), localHostMac = localMac.lowercase())
@@ -915,5 +915,79 @@ class ProtocolSuiteTest {
         assertFalse(state.features.hearingAidEnabled)
         assertTrue(state.features.hpsGainSwipeEnabled)
         assertTrue(state.features.hearingAssistEnabled)
+    }
+
+    @Test
+    fun `AacpCodec and StateReducer decode live 3-byte-header 0x002E, 0x000C PeerStatus, reversed 0x000E with local MAC inference, and 0x06 OwnsConnection`() {
+        // Control Command 0x06 OwnsConnection claim (0x01) and yield (0x00)
+        assertArrayEquals(
+            byteArrayOf(0x04, 0x00, 0x04, 0x00, 0x09, 0x00, 0x06, 0x01, 0x00, 0x00, 0x00),
+            AacpCodec.encodeOwnsConnection(true),
+        )
+        assertArrayEquals(
+            byteArrayOf(0x04, 0x00, 0x04, 0x00, 0x09, 0x00, 0x06, 0x00, 0x00, 0x00, 0x00),
+            AacpCodec.encodeOwnsConnection(false),
+        )
+
+        // Live OnePlus 15 0x002E format (3-byte header [01 00 01] + 6B MAC + status0 + status1 = 17 bytes)
+        // Uses synthetic sanitized MACs AA:11:22:33:44:55 (local phone) and BB:66:77:88:99:00 (external peer)
+        val liveSinglePeer2E = byteArrayOf(
+            0x04, 0x00, 0x04, 0x00, 0x2E, 0x00, 0x01, 0x00, 0x01,
+            0xAA.toByte(), 0x11, 0x22, 0x33, 0x44, 0x55, 0x02, 0x06,
+        )
+        val framer = AacpStreamFramer()
+        assertTrue(framer.feed(liveSinglePeer2E.copyOfRange(0, 10)).isEmpty())
+        val framed2E = framer.feed(liveSinglePeer2E.copyOfRange(10, 17))
+        assertEquals(1, framed2E.size)
+        assertArrayEquals(liveSinglePeer2E, framed2E[0])
+
+        val ev2E = AacpCodec.decodeNotification(framed2E[0]) as AacpEvent.ConnectedDevicesChanged
+        assertEquals(1, ev2E.activeDeviceCount)
+        assertEquals(listOf("AA:11:22:33:44:55"), ev2E.deviceMacs)
+        assertEquals(1, ev2E.peers.size)
+        assertEquals(0x02, ev2E.peers[0].status0)
+        assertEquals(0x06, ev2E.peers[0].status1)
+
+        // Android restricts BluetoothAdapter.address -> returns dummy 02:00:00:00:00:00; reducer infers local MAC from single active 0x002E peer
+        var state = AirPodsState(connectionSource = ConnectionSource.AACP_ACTIVE, a2dpConnected = true)
+        state = StateReducer.reduce(state, ev2E, localHostMac = "02:00:00:00:00:00", localAudioActive = true)
+        assertEquals(1, state.connectedPeerCount)
+        assertEquals(1, state.connectedPeers.size)
+        assertEquals("AA:11:22:33:44:55", state.inferredLocalHostMac)
+        assertEquals(MultipointState.SINGLE_DEVICE, state.multipointState)
+
+        // Second peer (e.g., iPhone) joins in 0x002E -> count = 2, inferred local MAC preserved
+        val liveTwoPeers2E = byteArrayOf(
+            0x04, 0x00, 0x04, 0x00, 0x2E, 0x00, 0x01, 0x00, 0x02,
+            0xAA.toByte(), 0x11, 0x22, 0x33, 0x44, 0x55, 0x02, 0x06,
+            0xBB.toByte(), 0x66, 0x77, 0x88.toByte(), 0x99.toByte(), 0x00, 0x01, 0x02,
+        )
+        state = StateReducer.reduce(state, AacpCodec.decodeNotification(liveTwoPeers2E), localHostMac = "02:00:00:00:00:00")
+        assertEquals(2, state.connectedPeerCount)
+        assertEquals(2, state.connectedPeers.size)
+        assertEquals(MultipointState.THIS_DEVICE_ACTIVE, state.multipointState)
+
+        // 0x000E with reversed local MAC (55 44 33 22 11 AA -> AA:11:22:33:44:55) stays THIS_DEVICE_ACTIVE
+        val sourceLocalReversed = byteArrayOf(
+            0x04, 0x00, 0x04, 0x00, 0x0E, 0x00,
+            0x55, 0x44, 0x33, 0x22, 0x11, 0xAA.toByte(), 0x02,
+        )
+        state = StateReducer.reduce(state, AacpCodec.decodeNotification(sourceLocalReversed), localHostMac = "02:00:00:00:00:00")
+        assertEquals("AA:11:22:33:44:55", state.activeAudioOwnerMac)
+        assertEquals(MultipointState.THIS_DEVICE_ACTIVE, state.multipointState)
+
+        // 0x000E with reversed external peer MAC (00 99 88 77 66 BB -> BB:66:77:88:99:00) switches to OTHER_DEVICE_ACTIVE
+        val sourceRemoteReversed = byteArrayOf(
+            0x04, 0x00, 0x04, 0x00, 0x0E, 0x00,
+            0x00, 0x99.toByte(), 0x88.toByte(), 0x77, 0x66, 0xBB.toByte(), 0x02,
+        )
+        state = StateReducer.reduce(state, AacpCodec.decodeNotification(sourceRemoteReversed), localHostMac = "02:00:00:00:00:00")
+        assertEquals("BB:66:77:88:99:00", state.activeAudioOwnerMac)
+        assertEquals(MultipointState.OTHER_DEVICE_ACTIVE, state.multipointState)
+
+        // 0x000C PeerStatus decodes cleanly instead of Unknown
+        val peerStatusPkt = byteArrayOf(0x04, 0x00, 0x04, 0x00, 0x0C, 0x00, 0x01, 0x00)
+        val peerEv = AacpCodec.decodeNotification(peerStatusPkt) as AacpEvent.PeerStatusChanged
+        assertEquals(0x01, peerEv.statusCode)
     }
 }

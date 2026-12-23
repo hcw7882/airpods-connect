@@ -207,9 +207,10 @@ def decode_aacp(payload: bytes, ertm: bool, sanitize: bool) -> tuple[str, str, s
         cname = CONTROL_CMDS.get(cmd, f"0x{cmd:02X}")
         summary = f"cmd={cname}(0x{cmd:02X}) d1=0x{aacp[7]:02X} d2=0x{aacp[8]:02X}"
     elif opcode == 0x000E and len(aacp) >= 13:
-        mac = fmt_mac(aacp[6:12], sanitize)
+        # 0x000E transmits the 6-byte host MAC in reversed byte order; redact last 3 octets (indices 6,7,8 on wire)
+        mac = fmt_mac(aacp[6:12], sanitize, reverse=True)
         if sanitize:
-            masked.update((9, 10, 11))
+            masked.update((6, 7, 8))
         summary = f"activeMac={mac} sourceType=0x{aacp[12]:02X}"
     elif opcode == 0x000F and len(aacp) >= 10:
         summary = f"mask={fmt_hex(aacp[6:10])}"
@@ -247,7 +248,9 @@ def decode_aacp(payload: bytes, ertm: bool, sanitize: bool) -> tuple[str, str, s
         summary = f"tokens={toks_out}"
     elif opcode == 0x002E and len(aacp) >= 7:
         count_off = None
-        if len(aacp) >= 8 and aacp[7] <= 8 and len(aacp) == 8 + aacp[7] * 8:
+        if len(aacp) >= 9 and aacp[8] <= 8 and len(aacp) == 9 + aacp[8] * 8:
+            count_off = 8
+        elif len(aacp) >= 8 and aacp[7] <= 8 and len(aacp) == 8 + aacp[7] * 8:
             count_off = 7
         elif aacp[6] <= 8 and len(aacp) == 7 + aacp[6] * 8:
             count_off = 6

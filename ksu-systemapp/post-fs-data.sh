@@ -1,7 +1,8 @@
 #!/system/bin/sh
-# Runtime-gated Apple VendorID 0x004C spoofing for OnePlus 15 / ColorOS 17.
-# ColorOS 17 reads bluetooth.device_id.* natively in oplus_btif_device_identification.cc —
-# zero C++ native hooks and zero LSPosed dependency required.
+# Runtime-gated Bluetooth Device ID props for OnePlus 15 / ColorOS 17.
+# ColorOS 17 libbluetooth_jni.so reads vendor_id_source/product_id/version from these sysprops
+# (btif_enable_bluetooth_evt @ 0x80880c..0x808848), while vendor=0x079A is hardcoded in C++
+# and overridden to 0x004C by the isolated :xposed-vendorid ARM64 hook when FLAG_FILE exists.
 FLAG_FILE="/data/local/tmp/airpods_connect_spoof_004c"
 
 if [ -f "$FLAG_FILE" ] && command -v resetprop >/dev/null 2>&1; then

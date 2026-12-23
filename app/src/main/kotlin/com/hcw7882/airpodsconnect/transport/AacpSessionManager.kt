@@ -251,11 +251,13 @@ class AacpSessionManager(
         }
     }
 
-    fun sendClaimAudio() {
+    fun sendOwnsConnection(owns: Boolean) {
         scope.launch(Dispatchers.IO) {
-            writePacket("ClaimAudio(0x06=1)", AacpCodec.encodeClaimAudio())
+            writePacket("OwnsConnection($owns)", AacpCodec.encodeOwnsConnection(owns))
         }
     }
+
+    fun sendClaimAudio() = sendOwnsConnection(true)
 
     fun sendHearingAidControl(enrolled: Boolean, enabled: Boolean) {
         scope.launch(Dispatchers.IO) {
@@ -329,7 +331,14 @@ class AacpSessionManager(
             }
             for (frame in frames) {
                 val event = AacpCodec.decodeNotification(frame)
-                onTrace("RX", event::class.simpleName ?: "Event", frame)
+                val summary = when (event) {
+                    is AacpEvent.ConnectedDevicesChanged -> "ConnectedDevices(${event.activeDeviceCount} peer(s))"
+                    is AacpEvent.AudioOwnershipChanged ->
+                        "AudioOwnership(${event.activeSourceMac ?: "flag"}, type=${event.sourceType})"
+                    is AacpEvent.PeerStatusChanged -> "PeerStatus(0x${event.statusCode.toString(16)})"
+                    else -> event::class.simpleName ?: "Event"
+                }
+                onTrace("RX", summary, frame)
                 onEvent(event)
             }
         }

@@ -19,6 +19,7 @@ object AacpCodec {
     const val OPCODE_BATTERY: Int = 0x0004
     const val OPCODE_EAR_DETECTION: Int = 0x0006
     const val OPCODE_CONTROL: Int = 0x0009
+    const val OPCODE_PEER_STATUS: Int = 0x000C
     const val OPCODE_AUDIO_SOURCE_REQ: Int = 0x000D
     const val OPCODE_AUDIO_SOURCE_RESP: Int = 0x000E
     const val OPCODE_ENABLE_NOTIFICATIONS: Int = 0x000F
@@ -150,9 +151,12 @@ object AacpCodec {
     fun encodeHpsGainSwipe(enabled: Boolean): ByteArray =
         encodeToggle(CMD_HPS_GAIN_SWIPE, enabled)
 
+    /** Claims (owns=true -> 0x01) or yields (owns=false -> 0x00) audio connection ownership over AACP (0x0009 cmd 0x06). */
+    fun encodeOwnsConnection(owns: Boolean): ByteArray =
+        encodeControlCommand(CMD_OWNS_CONNECTION, if (owns) 0x01 else 0x00)
+
     /** Requests audio ownership back over AACP (0x0009 cmd 0x06 = 0x01). */
-    fun encodeClaimAudio(): ByteArray =
-        encodeControlCommand(CMD_OWNS_CONNECTION, 0x01)
+    fun encodeClaimAudio(): ByteArray = encodeOwnsConnection(true)
 
     fun encodeRename(newName: String): ByteArray {
         val utf8 = newName.trim().take(32).toByteArray(Charsets.UTF_8)
@@ -180,6 +184,7 @@ object AacpCodec {
                     AacpEvent.Unknown(opcode, frame.copyOf())
                 }
             }
+            OPCODE_PEER_STATUS -> decodePeerStatus(frame)
             OPCODE_AUDIO_SOURCE_RESP -> decodeAudioSource(frame)
             OPCODE_CONNECTED_DEVICES -> decodeConnectedDevices(frame)
             OPCODE_AUDIO_ROUTING_33, OPCODE_AUDIO_ROUTING_34 -> decodeAudioRoutingFlag(opcode, frame)
@@ -193,9 +198,26 @@ object AacpCodec {
         }
     }
 
+    private fun decodePeerStatus(frame: ByteArray): AacpEvent {
+        if (frame.size < 7) return AacpEvent.Unknown(OPCODE_PEER_STATUS, frame.copyOf())
+        val statusCode = frame[6].toInt() and 0xFF
+        val peerMac = if (frame.size >= 13) {
+            val candidate = formatMacReversed(frame, 6)
+            if (candidate != "00:00:00:00:00:00") candidate else null
+        } else {
+            null
+        }
+        return AacpEvent.PeerStatusChanged(
+            statusCode = statusCode,
+            peerMac = peerMac,
+            rawPayload = frame.copyOfRange(6, frame.size),
+        )
+    }
+
     private fun decodeAudioSource(frame: ByteArray): AacpEvent {
         if (frame.size < 13) return AacpEvent.Unknown(OPCODE_AUDIO_SOURCE_RESP, frame.copyOf())
-        val mac = formatMac(frame, 6)
+        // AirPods transmit the 6-byte host MAC in reversed byte order in 0x000E (e.g. 70 AE 52 B1 16 10 -> 10:16:B1:52:AE:70)
+        val mac = formatMacReversed(frame, 6)
         val sourceType = frame[12].toInt() and 0xFF
         return AacpEvent.AudioOwnershipChanged(
             ownedByThisDevice = (sourceType == 0),
@@ -205,25 +227,33 @@ object AacpCodec {
     }
 
     private fun decodeConnectedDevices(frame: ByteArray): AacpEvent {
+        // Live AirPods Pro 2 format: 04 00 04 00 2E 00 <hdr0> <hdr1> <count> [<mac:6B> <status0> <status1>]... (9 + 8*count)
+        // Also accept 2-byte header (8 + 8*count) and 1-byte count-only header (7 + 8*count).
         val countOffset = when {
+            frame.size >= 9 && (frame[8].toInt() and 0xFF).let { c -> c in 0..8 && frame.size == 9 + c * 8 } -> 8
             frame.size >= 8 && (frame[7].toInt() and 0xFF).let { c -> c in 0..8 && frame.size == 8 + c * 8 } -> 7
             frame.size >= 7 && (frame[6].toInt() and 0xFF).let { c -> c in 0..8 && frame.size == 7 + c * 8 } -> 6
             else -> return AacpEvent.Unknown(OPCODE_CONNECTED_DEVICES, frame.copyOf())
         }
         val count = frame[countOffset].toInt() and 0xFF
-        val activeMacs = mutableListOf<String>()
+        val activePeers = mutableListOf<ConnectedPeer>()
         var offset = countOffset + 1
         repeat(count) {
             if (offset + 8 > frame.size) return AacpEvent.Unknown(OPCODE_CONNECTED_DEVICES, frame.copyOf())
             val mac = formatMac(frame, offset)
             val status0 = frame[offset + 6].toInt() and 0xFF
             val status1 = frame[offset + 7].toInt() and 0xFF
-            if (status0 != 0 || status1 != 0) {
-                activeMacs.add(mac)
+            val peer = ConnectedPeer(macAddress = mac, status0 = status0, status1 = status1)
+            if (peer.isActive) {
+                activePeers.add(peer)
             }
             offset += 8
         }
-        return AacpEvent.ConnectedDevicesChanged(activeMacs.size, activeMacs)
+        return AacpEvent.ConnectedDevicesChanged(
+            activeDeviceCount = activePeers.size,
+            deviceMacs = activePeers.map { it.macAddress },
+            peers = activePeers,
+        )
     }
 
     private fun decodeAudioRoutingFlag(opcode: Int, frame: ByteArray): AacpEvent {
@@ -238,6 +268,9 @@ object AacpCodec {
 
     private fun formatMac(frame: ByteArray, offset: Int): String =
         (0 until 6).joinToString(":") { idx -> "%02X".format(frame[offset + idx].toInt() and 0xFF) }
+
+    private fun formatMacReversed(frame: ByteArray, offset: Int): String =
+        (5 downTo 0).joinToString(":") { idx -> "%02X".format(frame[offset + idx].toInt() and 0xFF) }
 
     private fun decodeBattery(frame: ByteArray): AacpEvent {
         if (frame.size < 7) return AacpEvent.Unknown(OPCODE_BATTERY, frame.copyOf())
