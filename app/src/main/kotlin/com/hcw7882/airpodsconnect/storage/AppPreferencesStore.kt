@@ -4,25 +4,27 @@ import android.content.Context
 import com.hcw7882.airpodsconnect.protocol.AppPreferences
 import com.hcw7882.airpodsconnect.protocol.HandshakeProfile
 import com.hcw7882.airpodsconnect.protocol.IdleHandBackTimeout
+import com.hcw7882.airpodsconnect.protocol.MULTIPOINT_RELEASE_DELAY_OPTIONS_SEC
 import com.hcw7882.airpodsconnect.protocol.PopupStyle
-import com.hcw7882.airpodsconnect.transport.OplusConflictDetector
 
 class AppPreferencesStore(context: Context) {
     private val prefs = context.getSharedPreferences("airpods_connect_settings", Context.MODE_PRIVATE)
 
     fun load(): AppPreferences {
         val styleName = prefs.getString("popup_style", PopupStyle.FAST_PAIR_BANNER.name)
-        val defaultHandshake = if (OplusConflictDetector.isAppleVendorIdActive()) {
-            HandshakeProfile.AUTO_V8_WITH_V2_FALLBACK
-        } else {
-            HandshakeProfile.LEGACY_V2
-        }
+        val defaultHandshake = HandshakeProfile.AUTO_V8_WITH_V2_FALLBACK
         val handshakeName = if (prefs.contains("handshake_profile")) {
             prefs.getString("handshake_profile", defaultHandshake.name)
         } else {
             defaultHandshake.name
         }
         val idleName = prefs.getString("idle_hand_back_timeout", IdleHandBackTimeout.OFF.name)
+        val savedReleaseDelay = prefs.getInt("multipoint_release_delay_sec", 3)
+        val releaseDelaySec = if (savedReleaseDelay in MULTIPOINT_RELEASE_DELAY_OPTIONS_SEC) {
+            savedReleaseDelay
+        } else {
+            3
+        }
         return AppPreferences(
             popupStyle = runCatching { PopupStyle.valueOf(styleName ?: "") }.getOrDefault(PopupStyle.FAST_PAIR_BANNER),
             suppressPopupWhenScreenOff = prefs.getBoolean("suppress_screen_off", true),
@@ -34,12 +36,18 @@ class AppPreferencesStore(context: Context) {
             autoHandoffRecencySec = prefs.getInt("auto_handoff_recency_sec", 60),
             idleHandBackTimeout = runCatching { IdleHandBackTimeout.valueOf(idleName ?: "") }
                 .getOrDefault(IdleHandBackTimeout.OFF),
+            multipointReleaseDelaySec = releaseDelaySec,
             handshakeProfile = runCatching { HandshakeProfile.valueOf(handshakeName ?: "") }
                 .getOrDefault(defaultHandshake),
         )
     }
 
     fun save(updated: AppPreferences) {
+        val validReleaseDelay = if (updated.multipointReleaseDelaySec in MULTIPOINT_RELEASE_DELAY_OPTIONS_SEC) {
+            updated.multipointReleaseDelaySec
+        } else {
+            3
+        }
         prefs.edit()
             .putString("popup_style", updated.popupStyle.name)
             .putBoolean("suppress_screen_off", updated.suppressPopupWhenScreenOff)
@@ -50,6 +58,7 @@ class AppPreferencesStore(context: Context) {
             .putBoolean("auto_handoff_pull", updated.autoHandoffPullOnPlay)
             .putInt("auto_handoff_recency_sec", updated.autoHandoffRecencySec)
             .putString("idle_hand_back_timeout", updated.idleHandBackTimeout.name)
+            .putInt("multipoint_release_delay_sec", validReleaseDelay)
             .putString("handshake_profile", updated.handshakeProfile.name)
             .apply()
     }

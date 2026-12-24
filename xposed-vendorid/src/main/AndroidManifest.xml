@@ -2,7 +2,7 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <application android:label="AirPods Connect VendorID Hook">
         <meta-data android:name="xposedmodule" android:value="true" />
-        <meta-data android:name="xposeddescription" android:value="Isolated runtime-gated ARM64 SDP_SetLocalDiRecord hook (0x079A -> 0x004C) for OnePlus 15 / ColorOS 17 (zero legacy L2CAP hooks)." />
+        <meta-data android:name="xposeddescription" android:value="Isolated persistent ARM64 SDP_SetLocalDiRecord hook (0x079A -> 0x004C) for OnePlus 15 / ColorOS 17 with zero-SELinux IPC status (zero legacy L2CAP hooks)." />
         <meta-data android:name="xposedminversion" android:value="93" />
         <meta-data android:name="xposedscope" android:resource="@array/xposed_scope" />
     </application>

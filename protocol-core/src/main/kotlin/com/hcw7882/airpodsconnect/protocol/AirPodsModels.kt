@@ -253,6 +253,8 @@ data class FeatureSettings(
     val hearingAidConfig: HearingAidConfig? = null,
 )
 
+val MULTIPOINT_RELEASE_DELAY_OPTIONS_SEC = listOf(2, 3, 5, 0)
+
 data class AppPreferences(
     val popupStyle: PopupStyle = PopupStyle.FAST_PAIR_BANNER,
     val suppressPopupWhenScreenOff: Boolean = true,
@@ -263,6 +265,7 @@ data class AppPreferences(
     val autoHandoffPullOnPlay: Boolean = false,
     val autoHandoffRecencySec: Int = 60,
     val idleHandBackTimeout: IdleHandBackTimeout = IdleHandBackTimeout.OFF,
+    val multipointReleaseDelaySec: Int = 3,
     val handshakeProfile: HandshakeProfile = HandshakeProfile.AUTO_V8_WITH_V2_FALLBACK,
 )
 

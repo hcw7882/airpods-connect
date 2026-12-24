@@ -1,5 +1,12 @@
 package com.hcw7882.airpodsconnect.xposed
 
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import de.robv.android.xposed.IXposedHookLoadPackage
 import de.robv.android.xposed.IXposedHookZygoteInit
 import de.robv.android.xposed.XC_MethodHook
@@ -7,6 +14,7 @@ import de.robv.android.xposed.XposedBridge
 import de.robv.android.xposed.XposedHelpers
 import de.robv.android.xposed.callbacks.XC_LoadPackage
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Isolated LSPosed module scoped exclusively to com.android.bluetooth.
@@ -19,27 +27,71 @@ import java.io.File
  * - libairpods_vendorid.so atomically swaps that verified .data pointer (zero .text patching,
  *   zero legacy Fluoride L2CAP hooks, full ARM64 BTI/PAC compatibility) to rewrite 0x079A -> 0x004C.
  *
+ * v0.6.2 Reboot-Persistent Zero-SELinux Design:
+ * - Enabling this module for com.android.bluetooth in LSPosed Manager directly enables the hook
+ *   on every boot (no external flag file required).
+ * - Crash-loop guard, status file, and optional emergency disable file live inside
+ *   com.android.bluetooth's own SELinux-allowed device-protected filesDir.
+ * - Reports live status to com.hcw7882.airpodsconnect via explicit package-targeted broadcasts.
+ *
  * INVARIANTS (ADR-002 & ADR-003):
  * - NEVER hook legacy Fluoride L2CAP flow-control functions (OxygenOS 16 / ColorOS 17 fixed upstream).
- * - Runtime-gated: loads libairpods_vendorid.so ONLY when `/data/local/tmp/airpods_connect_spoof_004c` exists.
- * - Crash-loop kill switch (`/data/local/tmp/airpods_connect_hook_guard`): if com.android.bluetooth
- *   restarts twice within 15 seconds while active, auto-bypasses the hook cleanly.
  * - Fails open on any symbol/signature mismatch across future ColorOS OTAs.
  */
 class VendorIdHook : IXposedHookZygoteInit, IXposedHookLoadPackage {
     companion object {
-        private const val TOGGLE_FLAG_PATH = "/data/local/tmp/airpods_connect_spoof_004c"
-        private const val CRASH_GUARD_PRIMARY = "/data/local/tmp/airpods_connect_hook_guard"
-        private const val CRASH_GUARD_FALLBACK = "/data/user_de/0/com.android.bluetooth/cache/airpods_connect_hook_guard"
-        private const val HOOK_STATUS_PATH = "/data/local/tmp/airpods_connect_hook_status"
+        private const val TARGET_BT_PACKAGE = "com.android.bluetooth"
+        private const val APP_PACKAGE = "com.hcw7882.airpodsconnect"
+        private const val ACTION_QUERY_VENDORID_STATUS = "com.hcw7882.airpodsconnect.ACTION_QUERY_VENDORID_STATUS"
+        private const val ACTION_VENDORID_STATUS = "com.hcw7882.airpodsconnect.ACTION_VENDORID_STATUS"
+        private const val EXTRA_STATUS = "status"
+
+        private const val CRASH_GUARD_FILENAME = "airpods_connect_hook_guard"
+        private const val HOOK_STATUS_FILENAME = "airpods_connect_hook_status"
+        private const val EMERGENCY_DISABLE_FILENAME = "airpods_connect_disable_hook"
+        private const val FALLBACK_BT_FILES_DIR = "/data/user_de/0/com.android.bluetooth/files"
+
         private const val CRASH_WINDOW_MS = 15_000L
         private const val CRASH_THRESHOLD_RESTARTS = 2
 
+        private val mainHandler = Handler(Looper.getMainLooper())
+        private val crashGuardChecked = AtomicBoolean(false)
+        private val receiverRegistered = AtomicBoolean(false)
+
         @Volatile private var moduleApkPath: String? = null
         @Volatile private var nativeLoaded: Boolean = false
+        @Volatile private var hookBlocked: Boolean = false
+        @Volatile private var cachedAppContext: Context? = null
+        @Volatile private var cachedStorageDir: File? = null
+        @Volatile private var lastStatus: String = "ARMED:pending"
 
         @JvmStatic
-        private external fun nativeInstallHook(): String
+        private external fun nativeInstallHook(statusPath: String): String
+
+        @JvmStatic
+        private external fun nativeGetLastStatus(): String
+
+        @JvmStatic
+        fun onNativeStatusChanged(status: String) {
+            if (status.isBlank()) return
+            lastStatus = status
+            val ctx = cachedAppContext ?: return
+            mainHandler.post {
+                broadcastStatus(ctx, status)
+            }
+        }
+
+        private fun broadcastStatus(context: Context, status: String) {
+            runCatching {
+                val intent = Intent(ACTION_VENDORID_STATUS).apply {
+                    setPackage(APP_PACKAGE)
+                    putExtra(EXTRA_STATUS, status)
+                }
+                context.sendBroadcast(intent)
+            }.onFailure { err ->
+                XposedBridge.log("AirPodsHook: broadcastStatus failed -> ${err.message}")
+            }
+        }
     }
 
     override fun initZygote(startupParam: IXposedHookZygoteInit.StartupParam) {
@@ -47,20 +99,8 @@ class VendorIdHook : IXposedHookZygoteInit, IXposedHookLoadPackage {
     }
 
     override fun handleLoadPackage(lpparam: XC_LoadPackage.LoadPackageParam) {
-        if (lpparam.packageName != "com.android.bluetooth") return
-
-        val enabled = File(TOGGLE_FLAG_PATH).exists()
-        XposedBridge.log("AirPodsHook: attached to com.android.bluetooth (spoof004C=$enabled)")
-        if (!enabled) {
-            writeStatusBestEffort("DISABLED")
-            return
-        }
-
-        if (checkAndRecordCrashLoopGuard()) {
-            XposedBridge.log("AirPodsHook: auto-disabled after BT crash loop")
-            writeStatusBestEffort("BYPASSED_CRASH_LOOP")
-            return
-        }
+        if (lpparam.packageName != TARGET_BT_PACKAGE) return
+        XposedBridge.log("AirPodsHook: attached to $TARGET_BT_PACKAGE (LSPosed-managed persistent mode)")
 
         runCatching {
             val adapterService = XposedHelpers.findClassIfExists(
@@ -69,7 +109,7 @@ class VendorIdHook : IXposedHookZygoteInit, IXposedHookLoadPackage {
             )
             if (adapterService == null) {
                 XposedBridge.log("AirPodsHook: AdapterService not found on this ROM; failing open safely")
-                writeStatusBestEffort("FAIL_OPEN:no_adapter_service")
+                lastStatus = "FAIL_OPEN:no_adapter_service"
                 return
             }
 
@@ -79,36 +119,134 @@ class VendorIdHook : IXposedHookZygoteInit, IXposedHookLoadPackage {
                 "onCreate",
                 object : XC_MethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
-                        installNativeHookIfNeeded("AdapterService.onCreate(before)")
+                        val ctx = param.thisObject as? Context
+                        val storageDir = resolveStorageDir(ctx)
+                        cachedStorageDir = storageDir
+                        if (ctx != null) {
+                            cachedAppContext = ctx.applicationContext ?: ctx
+                        }
+
+                        val statusFile = File(storageDir, HOOK_STATUS_FILENAME)
+                        if (File(storageDir, EMERGENCY_DISABLE_FILENAME).exists()) {
+                            hookBlocked = true
+                            lastStatus = "DISABLED:emergency_file"
+                            writeStatusBestEffort(statusFile, lastStatus)
+                            XposedBridge.log("AirPodsHook: emergency disable file present; passing through untouched")
+                            return
+                        }
+
+                        if (checkAndRecordCrashLoopGuardOnce(storageDir)) {
+                            hookBlocked = true
+                            lastStatus = "BYPASSED_CRASH_LOOP"
+                            writeStatusBestEffort(statusFile, lastStatus)
+                            XposedBridge.log("AirPodsHook: auto-disabled after BT crash loop")
+                            return
+                        }
+
+                        installNativeHookIfNeeded(statusFile, "AdapterService.onCreate(before)")
                     }
 
                     override fun afterHookedMethod(param: MethodHookParam) {
-                        installNativeHookIfNeeded("AdapterService.onCreate(after)")
+                        val appCtx = (param.thisObject as? Context)?.let { it.applicationContext ?: it }
+                        val storageDir = resolveStorageDir(appCtx)
+                        cachedStorageDir = storageDir
+                        if (appCtx != null) {
+                            cachedAppContext = appCtx
+                            registerStatusQueryReceiver(appCtx)
+                        }
+
+                        val statusFile = File(storageDir, HOOK_STATUS_FILENAME)
+                        if (!hookBlocked) {
+                            installNativeHookIfNeeded(statusFile, "AdapterService.onCreate(after)")
+                        }
+
+                        val current = resolveCurrentStatus(statusFile)
+                        if (appCtx != null) {
+                            broadcastStatus(appCtx, current)
+                        }
                     }
                 },
             )
         }.onFailure { err ->
+            val fallback = "FAIL_OPEN:${err::class.java.simpleName}"
+            lastStatus = fallback
             XposedBridge.log("AirPodsHook: failing open on OS update drift -> ${err.message}")
-            writeStatusBestEffort("FAIL_OPEN:${err::class.java.simpleName}")
         }
     }
 
-    private fun installNativeHookIfNeeded(stage: String) {
-        if (!File(TOGGLE_FLAG_PATH).exists()) return
+    private fun resolveStorageDir(context: Context?): File {
+        val resolved = runCatching {
+            context?.createDeviceProtectedStorageContext()?.filesDir
+        }.getOrNull()
+            ?: runCatching { context?.filesDir }.getOrNull()
+            ?: File(FALLBACK_BT_FILES_DIR)
+        runCatching { resolved.mkdirs() }
+        return resolved
+    }
+
+    private fun registerStatusQueryReceiver(context: Context) {
+        if (!receiverRegistered.compareAndSet(false, true)) return
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(recvCtx: Context, intent: Intent?) {
+                if (intent?.action != ACTION_QUERY_VENDORID_STATUS) return
+                val storageDir = cachedStorageDir ?: resolveStorageDir(recvCtx)
+                val statusFile = File(storageDir, HOOK_STATUS_FILENAME)
+                broadcastStatus(recvCtx, resolveCurrentStatus(statusFile))
+            }
+        }
+        val filter = IntentFilter(ACTION_QUERY_VENDORID_STATUS)
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                context.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED)
+            } else {
+                @Suppress("DEPRECATION")
+                context.registerReceiver(receiver, filter)
+            }
+            XposedBridge.log("AirPodsHook: registered status query IPC receiver")
+        }.onFailure { err ->
+            receiverRegistered.set(false)
+            XposedBridge.log("AirPodsHook: failed to register status query receiver -> ${err.message}")
+        }
+    }
+
+    private fun resolveCurrentStatus(statusFile: File): String {
+        if (nativeLoaded) {
+            val fromNative = runCatching { nativeGetLastStatus() }.getOrNull()?.trim()
+            if (!fromNative.isNullOrEmpty()) {
+                lastStatus = fromNative
+                return fromNative
+            }
+        }
+        val fromFile = runCatching {
+            if (statusFile.isFile && statusFile.canRead()) statusFile.readText().trim() else null
+        }.getOrNull()
+        if (!fromFile.isNullOrEmpty()) {
+            lastStatus = fromFile
+            return fromFile
+        }
+        return lastStatus
+    }
+
+    private fun installNativeHookIfNeeded(statusFile: File, stage: String) {
         runCatching {
             if (!nativeLoaded) {
                 if (!loadNativeLibrary()) {
+                    lastStatus = "FAIL_OPEN:native_load_failed"
+                    writeStatusBestEffort(statusFile, lastStatus)
                     XposedBridge.log("AirPodsHook: could not load libairpods_vendorid.so at $stage; failing open")
-                    writeStatusBestEffort("FAIL_OPEN:native_load_failed")
                     return
                 }
                 nativeLoaded = true
             }
-            val result = nativeInstallHook()
+            val result = nativeInstallHook(statusFile.absolutePath)
+            if (result.isNotBlank()) {
+                lastStatus = result
+            }
             XposedBridge.log("AirPodsHook: nativeInstallHook($stage) -> $result")
         }.onFailure { err ->
+            lastStatus = "FAIL_OPEN:${err::class.java.simpleName}"
+            writeStatusBestEffort(statusFile, lastStatus)
             XposedBridge.log("AirPodsHook: nativeInstallHook($stage) failed open -> ${err.message}")
-            writeStatusBestEffort("FAIL_OPEN:${err::class.java.simpleName}")
         }
     }
 
@@ -141,12 +279,16 @@ class VendorIdHook : IXposedHookZygoteInit, IXposedHookLoadPackage {
     }
 
     /**
-     * Records process start timestamp and returns true if com.android.bluetooth has already
-     * restarted at least [CRASH_THRESHOLD_RESTARTS] times within [CRASH_WINDOW_MS].
+     * Records process start timestamp once per Bluetooth process and returns true if
+     * com.android.bluetooth has already restarted at least [CRASH_THRESHOLD_RESTARTS] times
+     * within [CRASH_WINDOW_MS].
      */
-    private fun checkAndRecordCrashLoopGuard(): Boolean {
+    private fun checkAndRecordCrashLoopGuardOnce(storageDir: File): Boolean {
+        if (!crashGuardChecked.compareAndSet(false, true)) {
+            return hookBlocked
+        }
         val nowMs = System.currentTimeMillis()
-        val guardFile = selectWritableGuardFile() ?: return false
+        val guardFile = File(storageDir, CRASH_GUARD_FILENAME)
         val recent = runCatching {
             if (!guardFile.exists()) {
                 emptyList()
@@ -161,28 +303,14 @@ class VendorIdHook : IXposedHookZygoteInit, IXposedHookLoadPackage {
         runCatching {
             guardFile.parentFile?.mkdirs()
             guardFile.writeText(updated.joinToString("\n") + "\n")
-            guardFile.setReadable(true, false)
         }
         return recent.size >= CRASH_THRESHOLD_RESTARTS
     }
 
-    private fun selectWritableGuardFile(): File? {
-        for (path in listOf(CRASH_GUARD_PRIMARY, CRASH_GUARD_FALLBACK)) {
-            val f = File(path)
-            val writable = runCatching {
-                f.parentFile?.mkdirs()
-                if (f.exists()) f.canWrite() else f.createNewFile()
-            }.getOrDefault(false)
-            if (writable) return f
-        }
-        return null
-    }
-
-    private fun writeStatusBestEffort(status: String) {
+    private fun writeStatusBestEffort(statusFile: File, status: String) {
         runCatching {
-            val f = File(HOOK_STATUS_PATH)
-            f.writeText("$status\n")
-            f.setReadable(true, false)
+            statusFile.parentFile?.mkdirs()
+            statusFile.writeText("$status\n")
         }
     }
 }

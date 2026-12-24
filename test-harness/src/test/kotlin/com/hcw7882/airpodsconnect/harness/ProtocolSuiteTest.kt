@@ -990,4 +990,141 @@ class ProtocolSuiteTest {
         val peerEv = AacpCodec.decodeNotification(peerStatusPkt) as AacpEvent.PeerStatusChanged
         assertEquals(0x01, peerEv.statusCode)
     }
+
+    @Test
+    fun `MultipointOwnershipEngine decouples fast 0x06=0 pause release from legacy A2DP idle hand-back`() {
+        assertEquals(3, AppPreferences().multipointReleaseDelaySec)
+        assertEquals(listOf(2, 3, 5, 0), MULTIPOINT_RELEASE_DELAY_OPTIONS_SEC)
+
+        val ownership = MultipointOwnershipEngine()
+        val legacyHandoff = AutoHandoffEngine()
+
+        fun snap(
+            nowMs: Long,
+            isMediaPlaying: Boolean,
+            isCallActive: Boolean = false,
+            isMultipointLive: Boolean = true,
+            isAacpConnected: Boolean = true,
+            isInEarOrConnected: Boolean = true,
+            multipointState: MultipointState = MultipointState.THIS_DEVICE_ACTIVE,
+            releaseDelaySec: Int = 3,
+        ) = MultipointOwnershipEngine.OwnershipSnapshot(
+            nowMs = nowMs,
+            isAacpConnected = isAacpConnected,
+            isMultipointLive = isMultipointLive,
+            isInEarOrConnected = isInEarOrConnected,
+            isMediaPlaying = isMediaPlaying,
+            isCallActive = isCallActive,
+            multipointState = multipointState,
+            releaseDelaySec = releaseDelaySec,
+        )
+
+        fun legacySnap(nowMs: Long, isMediaPlaying: Boolean) = AutoHandoffEngine.HandoffSnapshot(
+            nowMs = nowMs,
+            isBonded = true,
+            isAudioConnectedHere = true,
+            isMediaPlaying = isMediaPlaying,
+            isCallActive = false,
+            lastVerifiedBleSeenMs = nowMs,
+            pullEnabled = false,
+            idleHandBackTimeoutMs = 0L, // Off!
+        )
+
+        // 1. Playback starts -> claim 0x06=1 immediately; repeated ticks while playing do not re-claim
+        assertEquals(
+            MultipointOwnershipEngine.OwnershipAction.ClaimOwnership("local media playback started"),
+            ownership.evaluate(snap(nowMs = 1_000L, isMediaPlaying = true)),
+        )
+        assertEquals(AutoHandoffEngine.HandoffAction.None, legacyHandoff.evaluate(legacySnap(1_000L, true)))
+        assertEquals(
+            MultipointOwnershipEngine.OwnershipAction.None,
+            ownership.evaluate(snap(nowMs = 2_000L, isMediaPlaying = true)),
+        )
+
+        // 2. Pause -> starts 3s debounce; quick resume at +2s cancels debounce without flapping
+        assertEquals(
+            MultipointOwnershipEngine.OwnershipAction.None,
+            ownership.evaluate(snap(nowMs = 10_000L, isMediaPlaying = false)),
+        )
+        assertEquals(3_000L, ownership.remainingReleaseMs(10_000L, 3))
+        assertEquals(1_000L, ownership.remainingReleaseMs(12_000L, 3))
+        assertEquals(
+            MultipointOwnershipEngine.OwnershipAction.None,
+            ownership.evaluate(snap(nowMs = 12_000L, isMediaPlaying = true)),
+        )
+        assertNull(ownership.remainingReleaseMs(12_500L, 3))
+
+        // 3. Pause again -> at +2.999s still None; at +3.000s emits ReleaseOwnership ONCE; legacy stays None
+        assertEquals(
+            MultipointOwnershipEngine.OwnershipAction.None,
+            ownership.evaluate(snap(nowMs = 20_000L, isMediaPlaying = false)),
+        )
+        assertEquals(
+            MultipointOwnershipEngine.OwnershipAction.None,
+            ownership.evaluate(snap(nowMs = 22_999L, isMediaPlaying = false)),
+        )
+        assertEquals(1L, ownership.remainingReleaseMs(22_999L, 3))
+        assertEquals(
+            MultipointOwnershipEngine.OwnershipAction.ReleaseOwnership(3_000L, 3),
+            ownership.evaluate(snap(nowMs = 23_000L, isMediaPlaying = false)),
+        )
+        assertEquals(AutoHandoffEngine.HandoffAction.None, legacyHandoff.evaluate(legacySnap(23_000L, false)))
+        assertTrue(ownership.isReleased())
+        // No duplicate 0x06=0 while remaining paused
+        assertEquals(
+            MultipointOwnershipEngine.OwnershipAction.None,
+            ownership.evaluate(snap(nowMs = 30_000L, isMediaPlaying = false)),
+        )
+        assertEquals(AutoHandoffEngine.HandoffAction.None, legacyHandoff.evaluate(legacySnap(30_000L, false)))
+
+        // 4. Resume after release -> claims 0x06=1 again; test 2s and 5s options
+        assertEquals(
+            MultipointOwnershipEngine.OwnershipAction.ClaimOwnership("local call started"),
+            ownership.evaluate(snap(nowMs = 40_000L, isMediaPlaying = false, isCallActive = true, releaseDelaySec = 2)),
+        )
+        assertEquals(
+            MultipointOwnershipEngine.OwnershipAction.None,
+            ownership.evaluate(snap(nowMs = 50_000L, isMediaPlaying = false, releaseDelaySec = 2)),
+        )
+        assertEquals(
+            MultipointOwnershipEngine.OwnershipAction.ReleaseOwnership(2_000L, 2),
+            ownership.evaluate(snap(nowMs = 52_000L, isMediaPlaying = false, releaseDelaySec = 2)),
+        )
+
+        ownership.evaluate(snap(nowMs = 60_000L, isMediaPlaying = true, releaseDelaySec = 5))
+        ownership.evaluate(snap(nowMs = 70_000L, isMediaPlaying = false, releaseDelaySec = 5))
+        assertEquals(
+            MultipointOwnershipEngine.OwnershipAction.None,
+            ownership.evaluate(snap(nowMs = 74_999L, isMediaPlaying = false, releaseDelaySec = 5)),
+        )
+        assertEquals(
+            MultipointOwnershipEngine.OwnershipAction.ReleaseOwnership(5_000L, 5),
+            ownership.evaluate(snap(nowMs = 75_000L, isMediaPlaying = false, releaseDelaySec = 5)),
+        )
+
+        // 5. Off (0s) and non-Multipoint (isMultipointLive = false) do not emit ReleaseOwnership
+        ownership.evaluate(snap(nowMs = 80_000L, isMediaPlaying = true, releaseDelaySec = 0))
+        assertEquals(
+            MultipointOwnershipEngine.OwnershipAction.None,
+            ownership.evaluate(snap(nowMs = 90_000L, isMediaPlaying = false, releaseDelaySec = 0)),
+        )
+        assertEquals(
+            MultipointOwnershipEngine.OwnershipAction.None,
+            ownership.evaluate(snap(nowMs = 100_000L, isMediaPlaying = false, isMultipointLive = false, releaseDelaySec = 3)),
+        )
+
+        // 6. onRemotePeerClaimed cancels pending release and avoids duplicate 0x06=0
+        ownership.onOwnershipConfirmed(true)
+        assertEquals(
+            MultipointOwnershipEngine.OwnershipAction.None,
+            ownership.evaluate(snap(nowMs = 110_000L, isMediaPlaying = false, releaseDelaySec = 3)),
+        )
+        ownership.onRemotePeerClaimed()
+        assertTrue(ownership.isReleased())
+        assertNull(ownership.remainingReleaseMs(111_000L, 3))
+        assertEquals(
+            MultipointOwnershipEngine.OwnershipAction.None,
+            ownership.evaluate(snap(nowMs = 115_000L, isMediaPlaying = false, releaseDelaySec = 3)),
+        )
+    }
 }

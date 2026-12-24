@@ -7,6 +7,7 @@ import android.content.Context
 import android.util.Log
 import com.hcw7882.airpodsconnect.protocol.*
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.io.IOException
@@ -278,7 +279,14 @@ class AacpSessionManager(
     }
 
     private suspend fun performHandshakeSequence(): Boolean {
-        val useV8 = when (getHandshakeProfile()) {
+        val profile = getHandshakeProfile()
+        if (profile == HandshakeProfile.AUTO_V8_WITH_V2_FALLBACK && VendorIdStatusClient.latestRawStatus == null) {
+            VendorIdStatusClient.queryStatus(context)
+            withTimeoutOrNull(150L) {
+                VendorIdStatusClient.rawStatus.first { it != null }
+            }
+        }
+        val useV8 = when (profile) {
             HandshakeProfile.FIRMWARE_9A348_V8 -> true
             HandshakeProfile.LEGACY_V2 -> false
             HandshakeProfile.AUTO_V8_WITH_V2_FALLBACK -> isAppleVendorIdActive() && !handshakeFallbackedToV2

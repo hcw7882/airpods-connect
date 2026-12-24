@@ -62,5 +62,6 @@ class AirPodsApplication : Application() {
             setShowBadge(false)
         }
         nm.createNotificationChannels(listOf(serviceChannel, alertsChannel, popupBannerChannel))
+        com.hcw7882.airpodsconnect.transport.VendorIdStatusClient.initialize(this)
     }
 }

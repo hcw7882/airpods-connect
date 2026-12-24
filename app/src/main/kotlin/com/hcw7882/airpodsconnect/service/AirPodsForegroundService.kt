@@ -31,6 +31,7 @@ import com.hcw7882.airpodsconnect.transport.AacpSessionManager
 import com.hcw7882.airpodsconnect.transport.AttOnDemandClient
 import com.hcw7882.airpodsconnect.transport.BleContinuityScanner
 import com.hcw7882.airpodsconnect.transport.OplusConflictDetector
+import com.hcw7882.airpodsconnect.transport.VendorIdStatusClient
 import com.hcw7882.airpodsconnect.transport.toDetailedString
 import com.hcw7882.airpodsconnect.widget.AirPodsGlanceWidget
 import kotlinx.coroutines.*
@@ -123,11 +124,23 @@ class AirPodsForegroundService : Service(), AirPodsCommandHandler {
             sessionManager.setInternalAudioSuspension(suspended)
         }
 
+        VendorIdStatusClient.initialize(this)
+        VendorIdStatusClient.queryStatus(this)
+        serviceScope.launch {
+            VendorIdStatusClient.rawStatus.collect { raw ->
+                if (raw != null) {
+                    AirPodsServiceBus.appendTrace("SYS", "VendorID IPC", raw)
+                    autoHandoff.onStateOrPrefsChanged()
+                }
+            }
+        }
+
         autoHandoff = AutoHandoffController(
             context = this,
             scope = serviceScope,
             getState = { AirPodsServiceBus.state.value },
             findBondedAirPods = { findBondedAirPods() },
+            isAppleVendorIdActive = { OplusConflictDetector.isAppleVendorIdActive() },
             onPullRequested = { device, trigger, privilegedConnected ->
                 sessionManager.connect(device)
                 val statusMsg = if (privilegedConnected) {
@@ -153,6 +166,12 @@ class AirPodsForegroundService : Service(), AirPodsCommandHandler {
                 sessionManager.sendOwnsConnection(owns)
                 val actionLabel = if (owns) "Claimed audio (0x06=1)" else "Yielded audio (0x06=0)"
                 val msg = "$actionLabel: $reason"
+                AirPodsServiceBus.updateState { it.copy(handoffStatus = msg) }
+                AirPodsServiceBus.appendTrace("SYS", msg, "")
+            },
+            onMultipointFastReleaseRequested = { delaySec ->
+                sessionManager.sendOwnsConnection(false)
+                val msg = "Released audio (0x06=0) after ${delaySec}s pause (Multipoint ready)"
                 AirPodsServiceBus.updateState { it.copy(handoffStatus = msg) }
                 AirPodsServiceBus.appendTrace("SYS", msg, "")
             },
@@ -674,6 +693,9 @@ class AirPodsForegroundService : Service(), AirPodsCommandHandler {
         if (event is AacpEvent.ControlStateChanged && event.commandId == AacpCodec.CMD_CLICK_HOLD_MODE) {
             clickHoldConfirmJob?.cancel()
         }
+        if (event is AacpEvent.ControlStateChanged && event.commandId == AacpCodec.CMD_OWNS_CONNECTION) {
+            autoHandoff.onOwnershipConfirmed(event.data1.toInt() == 1)
+        }
 
         val prevMultipoint = AirPodsServiceBus.state.value.multipointState
         val localAudioActive = autoHandoff.isLocalAudioActive()
@@ -685,6 +707,7 @@ class AirPodsForegroundService : Service(), AirPodsCommandHandler {
             state.multipointState == MultipointState.OTHER_DEVICE_ACTIVE
         ) {
             if (event is AacpEvent.AudioOwnershipChanged) {
+                autoHandoff.onRemotePeerClaimed()
                 sessionManager.sendOwnsConnection(false)
                 val paused = autoHandoff.pauseLocalMediaPlayback()
                 val msg = if (paused) {
@@ -701,7 +724,11 @@ class AirPodsForegroundService : Service(), AirPodsCommandHandler {
         }
 
         when (event) {
+            is AacpEvent.ConnectedDevicesChanged -> {
+                autoHandoff.onStateOrPrefsChanged()
+            }
             is AacpEvent.EarDetectionReport -> {
+                autoHandoff.onStateOrPrefsChanged()
                 serviceScope.launch {
                     earRouter.onEarStateChanged(
                         device = sessionManager.getActiveDevice(),

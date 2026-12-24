@@ -32,6 +32,7 @@ import com.hcw7882.airpodsconnect.storage.AppPreferencesStore
 import com.hcw7882.airpodsconnect.transport.OnePlusDiagnostics
 import com.hcw7882.airpodsconnect.transport.OplusConflictDetector
 import com.hcw7882.airpodsconnect.transport.OverlayStatus
+import com.hcw7882.airpodsconnect.transport.VendorIdStatusClient
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
@@ -67,15 +68,21 @@ class MainActivity : ComponentActivity() {
             MaterialTheme(colorScheme = darkColorScheme()) {
                 val state by AirPodsServiceBus.state.collectAsState()
                 val traces by AirPodsServiceBus.traces.collectAsState()
+                val vendorIdRawStatus by VendorIdStatusClient.rawStatus.collectAsState()
                 var diagnostics by remember { mutableStateOf(OplusConflictDetector.inspect(this)) }
                 var attOutput by remember { mutableStateOf<String?>(null) }
                 var showRenameDialog by remember { mutableStateOf(false) }
                 val uiScope = rememberCoroutineScope()
 
-                // Auto-refresh permission/overlay/battery diagnostics when returning from Android Settings
+                LaunchedEffect(vendorIdRawStatus) {
+                    diagnostics = OplusConflictDetector.inspect(this@MainActivity)
+                }
+
+                // Auto-refresh permission/overlay/battery/VendorID IPC diagnostics on resume
                 DisposableEffect(this) {
                     val observer = LifecycleEventObserver { _, event ->
                         if (event == Lifecycle.Event.ON_RESUME) {
+                            VendorIdStatusClient.queryStatus(this@MainActivity)
                             diagnostics = OplusConflictDetector.inspect(this@MainActivity)
                         }
                     }
@@ -101,7 +108,10 @@ class MainActivity : ComponentActivity() {
                     traces = traces,
                     diagnostics = diagnostics,
                     attOutput = attOutput,
-                    onRefreshDiagnostics = { diagnostics = OplusConflictDetector.inspect(this) },
+                    onRefreshDiagnostics = {
+                        VendorIdStatusClient.queryStatus(this)
+                        diagnostics = OplusConflictDetector.inspect(this)
+                    },
                     onOpenBatterySettings = { openBatteryOptimizationSettings() },
                     onOpenOverlaySettings = { openOverlayPermissionSettings() },
                     onStartOrConnect = { AirPodsForegroundService.startAndConnect(this) },
@@ -151,7 +161,6 @@ class MainActivity : ComponentActivity() {
                     },
                     onClearTraces = { AirPodsServiceBus.clearTraces() },
                     onCopyDebugTrace = { copyDebugTraceToClipboard(state, traces, diagnostics) },
-                    onCopyCommand = { label, cmd -> copyCommandToClipboard(label, cmd) },
                     onReadAccessibilityAtt = {
                         uiScope.launch {
                             val handler = AirPodsServiceBus.commandHandler
@@ -203,12 +212,6 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun copyCommandToClipboard(label: String, command: String) {
-        val cm = getSystemService(ClipboardManager::class.java)
-        cm?.setPrimaryClip(ClipData.newPlainText(label, command))
-        Toast.makeText(this, "$label copied to clipboard", Toast.LENGTH_SHORT).show()
-    }
-
     private fun copyDebugTraceToClipboard(
         state: AirPodsState,
         traces: List<TraceEntry>,
@@ -223,8 +226,7 @@ class MainActivity : ComponentActivity() {
             "hookRaw=${diagnostics.vendorIdHookStatusRaw ?: "none"}, " +
             "vendorIdProp=${diagnostics.bluetoothVendorId ?: "unset"}, " +
             "apple004C=${diagnostics.appleVendorIdActive}, " +
-            "flag=${diagnostics.vendorIdToggleActive}, " +
-            "helperApk=${diagnostics.vendorIdHelperInstalled}"
+            "mpReleaseDelaySec=${state.preferences.multipointReleaseDelaySec}"
         val summary = DebugTraceFormatter.formatDiagnosticSummary(
             appVersion = appVersion,
             deviceSummary = deviceSummary,
@@ -325,7 +327,6 @@ private fun AirPodsDashboardScreen(
     onReadAtt: (AttHandle) -> Unit,
     onClearTraces: () -> Unit,
     onCopyDebugTrace: () -> Unit,
-    onCopyCommand: (label: String, command: String) -> Unit,
     onReadAccessibilityAtt: () -> Unit,
     onApplyTransparency: (TransparencyCustomization) -> Unit,
     onSetLoudSoundReduction: (Boolean) -> Unit,
@@ -533,7 +534,12 @@ private fun AirPodsDashboardScreen(
                     }
 
                     HorizontalDivider()
-                    Text("Software Auto-Handoff (No 0x004C Spoofing)", style = MaterialTheme.typography.titleSmall)
+                    Text("Legacy Single-Host Idle Hand-Back (A2DP Release)", style = MaterialTheme.typography.titleSmall)
+                    Text(
+                        "Optional A2DP disconnect for non-0x004C setups. Leave Off when using True 2-Device Multipoint.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.outline,
+                    )
                     FeatureToggle(
                         "Auto-Pull on Media Play / Call",
                         state.preferences.autoHandoffPullOnPlay,
@@ -569,13 +575,33 @@ private fun AirPodsDashboardScreen(
 
                     HorizontalDivider()
                     Text("True 2-Device Multipoint (VendorID 0x004C · ARM64 Hook)", style = MaterialTheme.typography.titleSmall)
-                    val propLabel = diagnostics.bluetoothVendorId ?: "unset (ColorOS hardcodes 0x079A)"
+                    Text("Fast Multipoint Audio Release (0x06=0)", style = MaterialTheme.typography.labelLarge)
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        MULTIPOINT_RELEASE_DELAY_OPTIONS_SEC.forEach { sec ->
+                            val chipLabel = if (sec == 0) "Off" else "${sec}s"
+                            FilterChip(
+                                selected = state.preferences.multipointReleaseDelaySec == sec,
+                                onClick = {
+                                    onUpdatePreferences(state.preferences.copy(multipointReleaseDelaySec = sec))
+                                },
+                                enabled = true,
+                                label = { Text(chipLabel, maxLines = 1) },
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
+                    Text(
+                        "Releases audio ownership (0x06=0) shortly after pause so paired Apple devices can take over instantly without disconnecting A2DP.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.outline,
+                    )
+
+                    val propLabel = diagnostics.bluetoothVendorId ?: "unset"
                     Text(
                         "VendorID Hook: ${diagnostics.vendorIdHookState.label}\n" +
-                            "Sysprop bluetooth.device_id.vendor_id: $propLabel\n" +
-                            "Helper APK: ${if (diagnostics.vendorIdHelperInstalled) "Installed" else "Not installed"} · " +
+                            "Controlled by LSPosed toggle for com.android.bluetooth\n" +
                             "KSU priv-app: ${if (diagnostics.hasBluetoothPrivileged) "Granted" else "Not granted"} · " +
-                            "Flag: ${if (diagnostics.vendorIdToggleActive) "On" else "Off"}",
+                            "Sysprop: $propLabel",
                         style = MaterialTheme.typography.bodySmall,
                         color = if (diagnostics.appleVendorIdActive) {
                             MaterialTheme.colorScheme.primary
@@ -583,16 +609,18 @@ private fun AirPodsDashboardScreen(
                             MaterialTheme.colorScheme.onSurface
                         },
                     )
-                    if (diagnostics.vendorIdToggleActive && !diagnostics.appleVendorIdActive) {
+                    if (!diagnostics.appleVendorIdActive) {
                         val hint = when (diagnostics.vendorIdHookState) {
                             com.hcw7882.airpodsconnect.transport.VendorIdHookState.ARMED ->
                                 "Hook armed — toggle Bluetooth off/on or reboot once so SDP_SetLocalDiRecord fires."
                             com.hcw7882.airpodsconnect.transport.VendorIdHookState.BYPASSED_CRASH_LOOP ->
-                                "Auto-disabled by BT crash-loop guard (${OplusConflictDetector.VENDOR_ID_CRASH_GUARD_FILE}). Remove guard file to retry."
+                                "Auto-disabled by BT crash-loop guard inside Bluetooth device-protected filesDir."
                             com.hcw7882.airpodsconnect.transport.VendorIdHookState.FAIL_OPEN ->
                                 "Hook failed open safely (${diagnostics.vendorIdHookStatusRaw ?: "OTA drift"})."
+                            com.hcw7882.airpodsconnect.transport.VendorIdHookState.DISABLED ->
+                                "Disabled by emergency disable file inside Bluetooth device-protected filesDir."
                             else ->
-                                "Flag exists, but :xposed-vendorid hook is not active yet. Enable it in LSPosed for com.android.bluetooth, disable KSU Unmount Modules for com.android.bluetooth, and reboot."
+                                "Enable the isolated VendorID hook module for com.android.bluetooth in LSPosed, disable KSU Unmount Modules for com.android.bluetooth, and reboot. No SELinux patches or flag files are needed."
                         }
                         Text(
                             hint,
@@ -600,28 +628,12 @@ private fun AirPodsDashboardScreen(
                             color = MaterialTheme.colorScheme.tertiary,
                         )
                     }
+                    OutlinedButton(
+                        onClick = onRefreshDiagnostics,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) { Text("Refresh Status") }
                     Text(
-                        OplusConflictDetector.ENABLE_SPOOF_CMD,
-                        style = MaterialTheme.typography.labelSmall,
-                        fontFamily = FontFamily.Monospace,
-                    )
-                    Text(
-                        OplusConflictDetector.DISABLE_SPOOF_CMD,
-                        style = MaterialTheme.typography.labelSmall,
-                        fontFamily = FontFamily.Monospace,
-                    )
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedButton(
-                            onClick = { onCopyCommand("Enable 0x004C", OplusConflictDetector.ENABLE_SPOOF_CMD) },
-                            modifier = Modifier.weight(1f),
-                        ) { Text("Copy Enable", maxLines = 1) }
-                        OutlinedButton(
-                            onClick = { onCopyCommand("Disable 0x004C", OplusConflictDetector.DISABLE_SPOOF_CMD) },
-                            modifier = Modifier.weight(1f),
-                        ) { Text("Copy Disable", maxLines = 1) }
-                    }
-                    Text(
-                        "ColorOS 17 hardcodes VendorID 0x079A in libbluetooth_jni.so. Install isolated :xposed-vendorid (LSPosed scope: com.android.bluetooth) to rewrite 0x079A -> 0x004C cleanly via .data pointer swap (zero L2CAP hooks).",
+                        "ColorOS 17 hardcodes VendorID 0x079A in libbluetooth_jni.so. The isolated VendorID hook module rewrites 0x079A -> 0x004C cleanly via .data pointer swap (zero L2CAP hooks).",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.outline,
                     )
@@ -653,7 +665,7 @@ private fun AirPodsDashboardScreen(
                     }
                     if (!diagnostics.appleVendorIdActive) {
                         Text(
-                            "Requires VendorID 0x004C — Current: ${diagnostics.bluetoothVendorId ?: "0x001D"} Stock",
+                            "Requires VendorID 0x004C — Current: ${diagnostics.vendorIdHookState.label}",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.tertiary,
                         )
