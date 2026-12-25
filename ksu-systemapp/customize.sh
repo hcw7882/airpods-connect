@@ -1,5 +1,5 @@
 #!/system/bin/sh
-ui_print "- Installing AirPods Connect v0.6.2 into /system/priv-app/AirPodsConnect"
+ui_print "- Installing AirPods Connect v0.6.4 into /system/priv-app/AirPodsConnect"
 if [ ! -f "$MODPATH/system/priv-app/AirPodsConnect/AirPodsConnect.apk" ]; then
   abort "! Missing AirPodsConnect.apk — build this zip using ./scripts/package_ksu_module.sh"
 fi

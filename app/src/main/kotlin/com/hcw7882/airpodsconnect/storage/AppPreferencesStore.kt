@@ -2,6 +2,7 @@ package com.hcw7882.airpodsconnect.storage
 
 import android.content.Context
 import com.hcw7882.airpodsconnect.protocol.AppPreferences
+import com.hcw7882.airpodsconnect.protocol.BleAutoConnectTriggerMode
 import com.hcw7882.airpodsconnect.protocol.HandshakeProfile
 import com.hcw7882.airpodsconnect.protocol.IdleHandBackTimeout
 import com.hcw7882.airpodsconnect.protocol.MULTIPOINT_RELEASE_DELAY_OPTIONS_SEC
@@ -25,6 +26,10 @@ class AppPreferencesStore(context: Context) {
         } else {
             3
         }
+        val bleTriggerName = prefs.getString(
+            "ble_auto_connect_trigger_mode",
+            BleAutoConnectTriggerMode.IN_EAR_OR_OUT_OF_CASE.name,
+        )
         return AppPreferences(
             popupStyle = runCatching { PopupStyle.valueOf(styleName ?: "") }.getOrDefault(PopupStyle.FAST_PAIR_BANNER),
             suppressPopupWhenScreenOff = prefs.getBoolean("suppress_screen_off", true),
@@ -37,6 +42,9 @@ class AppPreferencesStore(context: Context) {
             idleHandBackTimeout = runCatching { IdleHandBackTimeout.valueOf(idleName ?: "") }
                 .getOrDefault(IdleHandBackTimeout.OFF),
             multipointReleaseDelaySec = releaseDelaySec,
+            bleAutoConnectEnabled = prefs.getBoolean("ble_auto_connect_enabled", true),
+            bleAutoConnectTriggerMode = runCatching { BleAutoConnectTriggerMode.valueOf(bleTriggerName ?: "") }
+                .getOrDefault(BleAutoConnectTriggerMode.IN_EAR_OR_OUT_OF_CASE),
             handshakeProfile = runCatching { HandshakeProfile.valueOf(handshakeName ?: "") }
                 .getOrDefault(defaultHandshake),
         )
@@ -59,6 +67,8 @@ class AppPreferencesStore(context: Context) {
             .putInt("auto_handoff_recency_sec", updated.autoHandoffRecencySec)
             .putString("idle_hand_back_timeout", updated.idleHandBackTimeout.name)
             .putInt("multipoint_release_delay_sec", validReleaseDelay)
+            .putBoolean("ble_auto_connect_enabled", updated.bleAutoConnectEnabled)
+            .putString("ble_auto_connect_trigger_mode", updated.bleAutoConnectTriggerMode.name)
             .putString("handshake_profile", updated.handshakeProfile.name)
             .apply()
     }

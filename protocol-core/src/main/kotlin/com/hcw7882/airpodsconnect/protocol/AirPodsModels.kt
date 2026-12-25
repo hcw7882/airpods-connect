@@ -106,6 +106,22 @@ enum class IdleHandBackTimeout(val durationMs: Long, val label: String) {
     FIVE_MIN(300_000L, "5 min"),
 }
 
+enum class BleAutoConnectTriggerMode(val label: String) {
+    IN_EAR_OR_OUT_OF_CASE("Out of Case"),
+    LID_OPEN("Lid Open"),
+    OFF("Off"),
+}
+
+enum class BleAutoConnectScannerState(val label: String) {
+    WATCHING("Watching (Low Power)"),
+    PAUSED_CONNECTED("Paused (Connected)"),
+    SUPPRESSED_MANUAL_DISCONNECT("Paused (Manual Disconnect)"),
+    NEEDS_IRK("Needs stored IRK"),
+    NEEDS_BONDED_DEVICE("Needs bonded AirPods"),
+    BLUETOOTH_OFF("Paused (Bluetooth Off)"),
+    DISABLED("Disabled"),
+}
+
 enum class MultipointState(val label: String) {
     SINGLE_DEVICE("Single Device"),
     THIS_DEVICE_ACTIVE("This Phone Active"),
@@ -266,6 +282,8 @@ data class AppPreferences(
     val autoHandoffRecencySec: Int = 60,
     val idleHandBackTimeout: IdleHandBackTimeout = IdleHandBackTimeout.OFF,
     val multipointReleaseDelaySec: Int = 3,
+    val bleAutoConnectEnabled: Boolean = true,
+    val bleAutoConnectTriggerMode: BleAutoConnectTriggerMode = BleAutoConnectTriggerMode.IN_EAR_OR_OUT_OF_CASE,
     val handshakeProfile: HandshakeProfile = HandshakeProfile.AUTO_V8_WITH_V2_FALLBACK,
 )
 
@@ -313,6 +331,10 @@ data class AirPodsState(
     val hasStoredKeys: Boolean = false,
     val bleVerifiedByIrk: Boolean = false,
     val bleBatteryPrecise: Boolean = false,
+    val bleScannerState: BleAutoConnectScannerState = BleAutoConnectScannerState.DISABLED,
+    val bleWakeMatches: Int = 0,
+    val bleLastWakeMs: Long? = null,
+    val bleLastAutoConnectResult: String? = null,
     val lidOpen: Boolean = false,
     val speechDetected: Boolean = false,
     val multipointState: MultipointState = MultipointState.SINGLE_DEVICE,

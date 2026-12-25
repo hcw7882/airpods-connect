@@ -14,6 +14,8 @@ object DebugTraceFormatter {
         val trimmedUpper = hex.trim().uppercase()
         return if (
             summary.contains("KeysReceived", ignoreCase = true) ||
+            summary.contains("IRK", ignoreCase = true) && trimmedUpper.length >= 32 ||
+            summary.contains("ENC", ignoreCase = true) && trimmedUpper.length >= 32 ||
             trimmedUpper.startsWith("04 00 04 00 31 00")
         ) {
             "<REDACTED_MAGIC_KEYS>"
@@ -35,12 +37,20 @@ object DebugTraceFormatter {
         maxTraces: Int = 30,
     ): String {
         val lines = mutableListOf<String>()
+        val bleMode = if (state.preferences.bleAutoConnectEnabled) {
+            state.preferences.bleAutoConnectTriggerMode.name
+        } else {
+            "OFF"
+        }
+        val safeBleResult = state.bleLastAutoConnectResult?.let(::redactBluetoothMacs) ?: "none"
+
         lines += "=== AirPods Connect Debug Trace ==="
         lines += "App Version: $appVersion"
         lines += "Device: $deviceSummary"
         lines += "OPlus Overlay: $overlayStatus"
         lines += "Permissions: batteryOptIgnored=$ignoringBatteryOptimizations, canDrawOverlays=$canDrawOverlays, bluetoothPrivileged=$hasBluetoothPrivileged"
         lines += "VendorID Helper: $vendorIdHelperSummary"
+        lines += "BLE Auto-Connect: bleAutoConnect=$bleMode, bleScannerState=${state.bleScannerState.name}, bleWakeMatches=${state.bleWakeMatches}, bleLastResult=$safeBleResult"
         lines += "State: service=${state.serviceRunning}, a2dp=${state.a2dpConnected}, hfp=${state.hfpConnected}, aacp=${state.isAacpConnected} (${state.connectionSource})"
         lines += "Handshake Profile: ${state.preferences.handshakeProfile.label}"
         lines += "Firmware: ${state.firmwareVersion ?: "unknown"}"

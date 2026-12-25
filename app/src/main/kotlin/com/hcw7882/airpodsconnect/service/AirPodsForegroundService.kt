@@ -5,13 +5,17 @@ import android.app.Notification
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.os.IBinder
+import android.provider.Settings
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
@@ -29,7 +33,9 @@ import com.hcw7882.airpodsconnect.storage.WidgetSnapshotStore
 import com.hcw7882.airpodsconnect.system.SystemMetadataPublisher
 import com.hcw7882.airpodsconnect.transport.AacpSessionManager
 import com.hcw7882.airpodsconnect.transport.AttOnDemandClient
+import com.hcw7882.airpodsconnect.transport.BleAutoConnectScanner
 import com.hcw7882.airpodsconnect.transport.BleContinuityScanner
+import com.hcw7882.airpodsconnect.transport.BluetoothProfileConnector
 import com.hcw7882.airpodsconnect.transport.OplusConflictDetector
 import com.hcw7882.airpodsconnect.transport.VendorIdStatusClient
 import com.hcw7882.airpodsconnect.transport.toDetailedString
@@ -38,10 +44,10 @@ import kotlinx.coroutines.*
 
 /**
  * Persistent foreground service coordinating AACP (0x1001), on-demand ATT (0x001f),
- * IRK+ENC-backed 1% BLE Continuity fallback, Fast Pair / Case-Open / Dynamic-Island popups,
- * Conversational Awareness media ducking, privileged ear-detection routing,
- * Software Auto-Handoff, 2-Device Multipoint takeover handling, smart battery alerts,
- * and Jetpack Glance widget updates.
+ * IRK-verified BLE background auto-connect (passive Peer-2 join), IRK+ENC 1% BLE Continuity fallback,
+ * Fast Pair / Case-Open / Dynamic-Island popups, Conversational Awareness media ducking,
+ * privileged ear-detection routing, Software Auto-Handoff, 2-Device Multipoint takeover handling,
+ * smart battery alerts, and Jetpack Glance widget updates.
  */
 class AirPodsForegroundService : Service(), AirPodsCommandHandler {
 
@@ -49,7 +55,10 @@ class AirPodsForegroundService : Service(), AirPodsCommandHandler {
         private const val TAG = "AirPodsConnect"
         private const val NOTIFICATION_ID = 1001
         private const val ALERT_NOTIFICATION_BASE_ID = 2000
+        private const val BLE_WAKE_NOTIFICATION_ID = 2050
         private const val PENDING_MODE_TTL_MS = 15_000L
+        private const val PASSIVE_JOIN_WINDOW_MS = 15_000L
+        private const val BLE_CONNECT_TIMEOUT_MS = 12_000L
         private const val CLICK_HOLD_CONFIRM_TIMEOUT_MS = 1_800L
 
         const val ACTION_START_AND_CONNECT = "com.hcw7882.airpodsconnect.ACTION_START_AND_CONNECT"
@@ -88,6 +97,8 @@ class AirPodsForegroundService : Service(), AirPodsCommandHandler {
     private lateinit var keyManager: KeyStoreKeyManager
     private lateinit var sessionManager: AacpSessionManager
     private lateinit var attClient: AttOnDemandClient
+    private lateinit var profileConnector: BluetoothProfileConnector
+    private lateinit var bleAutoConnectScanner: BleAutoConnectScanner
     private lateinit var bleScanner: BleContinuityScanner
     private lateinit var earRouter: EarDetectionRouter
     private lateinit var caDucker: ConversationalAwarenessDucker
@@ -98,9 +109,20 @@ class AirPodsForegroundService : Service(), AirPodsCommandHandler {
 
     private var widgetRefreshJob: Job? = null
     private var clickHoldConfirmJob: Job? = null
+    private var bleConnectTimeoutJob: Job? = null
 
     @Volatile private var cachedKeys: AirPodsKeys? = null
     @Volatile private var pendingListeningMode: Pair<ListeningMode, Long>? = null
+    @Volatile private var pendingPassiveAutoConnectUntilMs: Long = 0L
+    @Volatile private var internalDisconnectInProgress: Boolean = false
+
+    private val btStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == BluetoothAdapter.ACTION_STATE_CHANGED) {
+                syncBleScanners()
+            }
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -118,6 +140,8 @@ class AirPodsForegroundService : Service(), AirPodsCommandHandler {
         }
 
         attClient = AttOnDemandClient(context = this)
+        profileConnector = BluetoothProfileConnector(context = this)
+        profileConnector.start()
         caDucker = ConversationalAwarenessDucker(this, serviceScope)
         popupManager = PopupOverlayManager(this, serviceScope)
         earRouter = EarDetectionRouter(this) { suspended ->
@@ -153,6 +177,7 @@ class AirPodsForegroundService : Service(), AirPodsCommandHandler {
             },
             onIdleReleaseRequested = { idleMs, _ ->
                 // Preserve ADR-004: ensure internal suspension is false so ACL releases cleanly
+                internalDisconnectInProgress = true
                 sessionManager.setInternalAudioSuspension(false)
                 serviceScope.launch {
                     delay(120)
@@ -202,6 +227,21 @@ class AirPodsForegroundService : Service(), AirPodsCommandHandler {
                 refreshNotificationAndWidget()
             },
             onHandshakeComplete = {
+                val passiveJoin = pendingPassiveAutoConnectUntilMs > System.currentTimeMillis()
+                pendingPassiveAutoConnectUntilMs = 0L
+                if (passiveJoin && !autoHandoff.isLocalAudioActive()) {
+                    // Join silently as Peer 2 without stealing audio playing on iPhone
+                    sessionManager.sendOwnsConnection(false)
+                    autoHandoff.onOwnershipConfirmed(false)
+                    val msg = "Joined passively as Peer 2 (0x06=0)"
+                    AirPodsServiceBus.updateState {
+                        it.copy(
+                            handoffStatus = msg,
+                            bleLastAutoConnectResult = "Connected passively as Peer 2 (0x06=0)",
+                        )
+                    }
+                    AirPodsServiceBus.appendTrace("SYS", "Passive Peer-2 join: sent OwnsConnection(false) (0x06=0)", "")
+                }
                 flushPendingListeningModeIfValid()
             },
             onDisconnected = { error ->
@@ -228,6 +268,25 @@ class AirPodsForegroundService : Service(), AirPodsCommandHandler {
             },
         )
 
+        bleAutoConnectScanner = BleAutoConnectScanner(
+            context = this,
+            getPreferences = { AirPodsServiceBus.state.value.preferences },
+            getIrk = { cachedKeys?.irk },
+            getEncKey = { cachedKeys?.encKey },
+            findBondedAirPods = { findBondedAirPods() },
+            isAudioConnected = {
+                val s = AirPodsServiceBus.state.value
+                s.a2dpConnected || s.hfpConnected
+            },
+            onScannerStateChanged = { scannerState ->
+                AirPodsServiceBus.updateState { it.copy(bleScannerState = scannerState) }
+            },
+            onProximityReport = { report -> handleBleReport(report) },
+            onWakeTriggerConnect = { device, _, nowMs ->
+                handleBleWakeTrigger(device, nowMs)
+            },
+        )
+
         bleScanner = BleContinuityScanner(
             context = this,
             getIrk = { cachedKeys?.irk },
@@ -243,9 +302,12 @@ class AirPodsForegroundService : Service(), AirPodsCommandHandler {
             buildNotification(),
             ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE,
         )
-        bleScanner.start()
+        runCatching {
+            registerReceiver(btStateReceiver, IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED))
+        }
         autoHandoff.start()
         syncConnectedAudioProfiles()
+        syncBleScanners()
         scheduleWidgetRefresh()
     }
 
@@ -266,16 +328,24 @@ class AirPodsForegroundService : Service(), AirPodsCommandHandler {
     override fun onDestroy() {
         clickHoldConfirmJob?.cancel()
         widgetRefreshJob?.cancel()
+        bleConnectTimeoutJob?.cancel()
+        runCatching { unregisterReceiver(btStateReceiver) }
         popupManager.dismiss()
         FastPairBannerNotifier.cancelTakeover(this)
         caDucker.release()
         earRouter.release()
         autoHandoff.release()
+        bleAutoConnectScanner.stop()
         bleScanner.stop()
+        profileConnector.release()
         sessionManager.disconnect(stopAutoReconnect = true)
         AirPodsServiceBus.commandHandler = null
         AirPodsServiceBus.updateState {
-            it.copy(serviceRunning = false, connectionSource = ConnectionSource.NONE)
+            it.copy(
+                serviceRunning = false,
+                connectionSource = ConnectionSource.NONE,
+                bleScannerState = BleAutoConnectScannerState.DISABLED,
+            )
         }
         WidgetSnapshotStore.save(this, AirPodsServiceBus.state.value)
         serviceScope.cancel()
@@ -314,6 +384,9 @@ class AirPodsForegroundService : Service(), AirPodsCommandHandler {
         val connected = intent.getBooleanExtra(EXTRA_PROFILE_CONNECTED, false)
 
         if (connected) {
+            bleConnectTimeoutJob?.cancel()
+            bleConnectTimeoutJob = null
+            getSystemService(NotificationManager::class.java)?.cancel(BLE_WAKE_NOTIFICATION_ID)
             FastPairBannerNotifier.cancelTakeover(this)
             AirPodsServiceBus.updateState { cur ->
                 when (profileType) {
@@ -322,6 +395,8 @@ class AirPodsForegroundService : Service(), AirPodsCommandHandler {
                     else -> cur
                 }
             }
+            bleAutoConnectScanner.notifyConnected(System.currentTimeMillis())
+            syncBleScanners()
             val adapter = getSystemService(BluetoothManager::class.java)?.adapter ?: return
             val device = runCatching { adapter.getRemoteDevice(address) }.getOrNull() ?: return
             sessionManager.onAudioProfileConnected(device)
@@ -354,6 +429,11 @@ class AirPodsForegroundService : Service(), AirPodsCommandHandler {
 
         autoHandoff.onStateOrPrefsChanged()
         if (!state.a2dpConnected && !state.hfpConnected) {
+            if (!earRouter.isAudioSuspendedToSpeaker && !internalDisconnectInProgress) {
+                bleAutoConnectScanner.notifyManualDisconnect(System.currentTimeMillis())
+            }
+            internalDisconnectInProgress = false
+            syncBleScanners()
             // Both audio profiles dropped -> trigger 3.5s multi-device ACL release timer (ADR-004)
             sessionManager.onAudioProfilesDisconnected()
         }
@@ -415,6 +495,8 @@ class AirPodsForegroundService : Service(), AirPodsCommandHandler {
     }
 
     override fun disconnectAndReleaseAcl() {
+        bleAutoConnectScanner.notifyManualDisconnect(System.currentTimeMillis())
+        syncBleScanners()
         sessionManager.disconnect(stopAutoReconnect = true)
     }
 
@@ -516,6 +598,7 @@ class AirPodsForegroundService : Service(), AirPodsCommandHandler {
         prefsStore.save(prefs)
         AirPodsServiceBus.updateState { it.copy(preferences = prefs) }
         autoHandoff.onStateOrPrefsChanged()
+        syncBleScanners()
     }
 
     override fun previewPopup(style: PopupStyle) {
@@ -674,6 +757,11 @@ class AirPodsForegroundService : Service(), AirPodsCommandHandler {
                         }
                         val label = if (profile == BluetoothProfile.A2DP) "A2DP" else "HFP"
                         AirPodsServiceBus.appendTrace("SYS", "Startup sync: $label connected", connectedAirPods.address)
+                        bleConnectTimeoutJob?.cancel()
+                        bleConnectTimeoutJob = null
+                        getSystemService(NotificationManager::class.java)?.cancel(BLE_WAKE_NOTIFICATION_ID)
+                        bleAutoConnectScanner.notifyConnected(System.currentTimeMillis())
+                        syncBleScanners()
                         autoHandoff.onStateOrPrefsChanged()
                         sessionManager.onAudioProfileConnected(connectedAirPods)
                         refreshNotificationAndWidget()
@@ -687,6 +775,83 @@ class AirPodsForegroundService : Service(), AirPodsCommandHandler {
         }
         runCatching { adapter.getProfileProxy(this, listener, BluetoothProfile.A2DP) }
         runCatching { adapter.getProfileProxy(this, listener, BluetoothProfile.HEADSET) }
+    }
+
+    private fun syncBleScanners() {
+        val state = AirPodsServiceBus.state.value
+        val audioConnected = state.a2dpConnected || state.hfpConnected
+        bleAutoConnectScanner.syncState()
+        if (audioConnected || bleAutoConnectScanner.isScanning()) {
+            bleScanner.stop()
+        } else {
+            bleScanner.start()
+        }
+    }
+
+    private fun handleBleWakeTrigger(device: BluetoothDevice, nowMs: Long) {
+        AirPodsServiceBus.updateState {
+            it.copy(
+                bleWakeMatches = it.bleWakeMatches + 1,
+                bleLastWakeMs = nowMs,
+            )
+        }
+        when (val result = profileConnector.connectPassive(device)) {
+            is BluetoothProfileConnector.ConnectResult.Initiated -> {
+                pendingPassiveAutoConnectUntilMs = nowMs + PASSIVE_JOIN_WINDOW_MS
+                val msg = "Initiated (${result.method})"
+                AirPodsServiceBus.updateState { it.copy(bleLastAutoConnectResult = msg) }
+                AirPodsServiceBus.appendTrace("BLE", "IRK-verified wake -> passive connect (${result.method})", "")
+                bleConnectTimeoutJob?.cancel()
+                bleConnectTimeoutJob = serviceScope.launch {
+                    delay(BLE_CONNECT_TIMEOUT_MS)
+                    val cur = AirPodsServiceBus.state.value
+                    if (!cur.a2dpConnected && !cur.hfpConnected) {
+                        bleAutoConnectScanner.notifyConnectFailed(System.currentTimeMillis())
+                        val timeoutMsg = "Connect attempt timed out (backoff armed)"
+                        AirPodsServiceBus.updateState { it.copy(bleLastAutoConnectResult = timeoutMsg) }
+                        AirPodsServiceBus.appendTrace("BLE", timeoutMsg, "")
+                    }
+                }
+            }
+            BluetoothProfileConnector.ConnectResult.PrivilegedPermissionMissing -> {
+                val msg = "Wake detected (install :ksu-systemapp for silent A2DP connect)"
+                AirPodsServiceBus.updateState { it.copy(bleLastAutoConnectResult = msg) }
+                AirPodsServiceBus.appendTrace(
+                    "BLE",
+                    "IRK-verified wake detected (privileged A2DP connect unavailable; install :ksu-systemapp)",
+                    "",
+                )
+                postBleWakeNotification()
+            }
+            is BluetoothProfileConnector.ConnectResult.Failed -> {
+                bleAutoConnectScanner.notifyConnectFailed(nowMs)
+                val msg = "Connect failed: ${result.reason}"
+                AirPodsServiceBus.updateState { it.copy(bleLastAutoConnectResult = msg) }
+                AirPodsServiceBus.appendTrace("BLE", "Passive connect failed (${result.reason})", "")
+            }
+        }
+    }
+
+    private fun postBleWakeNotification() {
+        val nm = getSystemService(NotificationManager::class.java) ?: return
+        val btIntent = Intent(Settings.ACTION_BLUETOOTH_SETTINGS).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK
+        }
+        val pi = PendingIntent.getActivity(
+            this,
+            BLE_WAKE_NOTIFICATION_ID,
+            btIntent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val notif = NotificationCompat.Builder(this, AirPodsApplication.CHANNEL_ALERTS)
+            .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
+            .setContentTitle("AirPods Pro 2 Nearby (Wake Detected)")
+            .setContentText("Tap to open Bluetooth settings, or flash :ksu-systemapp for silent Peer-2 join.")
+            .setSilent(true)
+            .setAutoCancel(true)
+            .setContentIntent(pi)
+            .build()
+        runCatching { nm.notify(BLE_WAKE_NOTIFICATION_ID, notif) }
     }
 
     private fun handleAacpEvent(event: AacpEvent) {
@@ -756,6 +921,7 @@ class AirPodsForegroundService : Service(), AirPodsCommandHandler {
                 cachedKeys = event.keys
                 runCatching { keyManager.saveKeys(event.keys) }
                     .onSuccess { Log.i(TAG, "Saved AirPods IRK/ENC keys into Android Keystore") }
+                syncBleScanners()
             }
             else -> Unit
         }

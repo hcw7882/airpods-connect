@@ -637,6 +637,54 @@ private fun AirPodsDashboardScreen(
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.outline,
                     )
+
+                    HorizontalDivider()
+                    Text("BLE Background Auto-Connect (IRK)", style = MaterialTheme.typography.titleSmall)
+                    FeatureToggle(
+                        "BLE Background Auto-Connect (IRK)",
+                        state.preferences.bleAutoConnectEnabled,
+                        enabled = true,
+                    ) { onUpdatePreferences(state.preferences.copy(bleAutoConnectEnabled = it)) }
+
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf(
+                            BleAutoConnectTriggerMode.IN_EAR_OR_OUT_OF_CASE,
+                            BleAutoConnectTriggerMode.LID_OPEN,
+                        ).forEach { mode ->
+                            FilterChip(
+                                selected = state.preferences.bleAutoConnectTriggerMode == mode,
+                                onClick = {
+                                    onUpdatePreferences(state.preferences.copy(bleAutoConnectTriggerMode = mode))
+                                },
+                                enabled = state.preferences.bleAutoConnectEnabled,
+                                label = { Text(mode.label, maxLines = 1) },
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
+
+                    val lastWakeText = state.bleLastWakeMs?.let { ts ->
+                        val fmt = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.getDefault())
+                        fmt.format(java.util.Date(ts))
+                    } ?: "None yet"
+                    Text(
+                        "Scanner: ${state.bleScannerState.label}\n" +
+                            "IRK wake matches: ${state.bleWakeMatches} · Last wake: $lastWakeText" +
+                            (state.bleLastAutoConnectResult?.let { "\nLast result: $it" } ?: ""),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (state.bleScannerState == BleAutoConnectScannerState.WATCHING) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.outline
+                        },
+                    )
+                    if (!diagnostics.hasBluetoothPrivileged) {
+                        Text(
+                            "BLE wake detection is active; flash :ksu-systemapp for silent background A2DP connect.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.tertiary,
+                        )
+                    }
                 }
             }
 

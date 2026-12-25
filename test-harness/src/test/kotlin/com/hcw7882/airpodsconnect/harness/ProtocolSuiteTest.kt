@@ -1127,4 +1127,204 @@ class ProtocolSuiteTest {
             ownership.evaluate(snap(nowMs = 115_000L, isMediaPlaying = false, releaseDelaySec = 3)),
         )
     }
+
+    @Test
+    fun `BleRpaResolver verifies reversed and canonical IRK orientations, caches match, and rejects non-RPA and stranger MACs`() {
+        val irk = ByteArray(16) { (it * 7 + 0x13).toByte() }
+        val strangerIrk = ByteArray(16) { (it * 3 + 0x55).toByte() }
+        val prand = byteArrayOf(0x5B, 0x24, 0x68)
+
+        val reversedRpa = BleRpaResolver.generateRpa(prand, irk, IrkByteOrder.REVERSED)
+        val canonicalRpa = BleRpaResolver.generateRpa(prand, irk, IrkByteOrder.CANONICAL)
+        val strangerRpa = BleRpaResolver.generateRpa(prand, strangerIrk, IrkByteOrder.REVERSED)
+
+        val resolver = BleRpaResolver()
+        val revMatch = resolver.resolve(reversedRpa.lowercase(), irk)
+        assertTrue(revMatch.matched)
+        assertEquals(IrkByteOrder.REVERSED, revMatch.matchedByteOrder)
+        assertEquals(IrkByteOrder.REVERSED, resolver.cachedByteOrder())
+
+        resolver.resetCache()
+        assertNull(resolver.cachedByteOrder())
+
+        val canMatch = resolver.resolve(canonicalRpa, irk)
+        assertTrue(canMatch.matched)
+        assertEquals(IrkByteOrder.CANONICAL, canMatch.matchedByteOrder)
+        assertEquals(IrkByteOrder.CANONICAL, resolver.cachedByteOrder())
+
+        // Cached canonical order still falls back properly for a reversed RPA if encountered
+        assertTrue(resolver.matches(reversedRpa, irk))
+        assertEquals(IrkByteOrder.REVERSED, resolver.cachedByteOrder())
+
+        assertFalse(resolver.matches(strangerRpa, irk))
+
+        // Reject non-RPA addresses (top two MSB bits != 01) and malformed strings
+        assertFalse(BleRpaResolver.isResolvablePrivateAddress("00:11:22:33:44:55")) // public/non-resolvable
+        assertFalse(BleRpaResolver.isResolvablePrivateAddress("C0:11:22:33:44:55")) // static random
+        assertFalse(BleRpaResolver.isResolvablePrivateAddress("80:11:22:33:44:55")) // reserved
+        assertFalse(BleRpaResolver.isResolvablePrivateAddress("not-a-mac"))
+        assertFalse(resolver.matches("C0:11:22:33:44:55", irk))
+        assertFalse(resolver.matches(reversedRpa, ByteArray(15)))
+    }
+
+    @Test
+    fun `BleProximityParser extracts wake states safely for Pro 2 Lightning and USB-C and ignores closed case`() {
+        val irk = ByteArray(16) { (it + 0x21).toByte() }
+        val rpa = BleRpaResolver.generateRpa(byteArrayOf(0x4D, 0xAA.toByte(), 0x11), irk, IrkByteOrder.CANONICAL)
+        val strangerRpa = BleRpaResolver.generateRpa(byteArrayOf(0x4D, 0xAA.toByte(), 0x11), ByteArray(16) { 0x09 })
+        val resolver = BleRpaResolver()
+
+        // Both buds in CLOSED case (0x64 = primaryInCase | primaryIsLeft | bothInCase, lidByte 0x09 -> bit 3 = 1 closed)
+        val closedCase = byteArrayOf(0x07, 0x19, 0x01, 0x20, 0x24, 0x64, 0x88.toByte(), 0x08, 0x09, 0x00, 0x00)
+        val parsedClosed = BleProximityParser.parse(closedCase, rpa, irk, encKey = null, rpaResolver = resolver)
+        assertNotNull(parsedClosed)
+        assertTrue(parsedClosed!!.bothInClosedCase)
+        assertFalse(parsedClosed.atLeastOneBudOutOfCase)
+        assertFalse(parsedClosed.matchesTrigger(BleAutoConnectTriggerMode.IN_EAR_OR_OUT_OF_CASE))
+        assertFalse(parsedClosed.matchesTrigger(BleAutoConnectTriggerMode.LID_OPEN))
+        assertFalse(parsedClosed.matchesTrigger(BleAutoConnectTriggerMode.OFF))
+
+        // Both buds in OPEN case (lidByte 0x01 -> bit 3 = 0 open)
+        val lidOpen = closedCase.copyOf().apply { this[8] = 0x01 }
+        val parsedLidOpen = BleProximityParser.parse(lidOpen, rpa, irk, rpaResolver = resolver)
+        assertNotNull(parsedLidOpen)
+        assertTrue(parsedLidOpen!!.lidStateReliable)
+        assertTrue(parsedLidOpen.lidOpen)
+        assertFalse(parsedLidOpen.bothInClosedCase)
+        assertFalse(parsedLidOpen.matchesTrigger(BleAutoConnectTriggerMode.IN_EAR_OR_OUT_OF_CASE))
+        assertTrue(parsedLidOpen.matchesTrigger(BleAutoConnectTriggerMode.LID_OPEN))
+
+        // One bud out of case / in-ear on AirPods Pro 2 Lightning (0x2014), status 0x22 = primaryIsLeft | primaryInEar
+        val outOfCase = byteArrayOf(0x07, 0x19, 0x01, 0x20, 0x14, 0x22, 0x88.toByte(), 0x08, 0x09, 0x00, 0x00)
+        val wrongEnc = ByteArray(16) { 0x33 }
+        val parsedOut = BleProximityParser.parse(outOfCase + ByteArray(16), rpa, irk, encKey = wrongEnc, rpaResolver = resolver)
+        assertNotNull(parsedOut)
+        assertEquals(0x2014, parsedOut!!.modelId)
+        assertTrue(parsedOut.anyInEar)
+        assertTrue(parsedOut.leftInEar)
+        assertTrue(parsedOut.atLeastOneBudOutOfCase)
+        assertTrue(parsedOut.matchesTrigger(BleAutoConnectTriggerMode.IN_EAR_OR_OUT_OF_CASE))
+        assertTrue(parsedOut.matchesTrigger(BleAutoConnectTriggerMode.LID_OPEN))
+        assertNotNull(parsedOut.report)
+        assertTrue(parsedOut.report!!.verifiedByIrk)
+
+        // Stranger RPA rejected & non-AirPods Apple model rejected
+        assertNull(BleProximityParser.parse(outOfCase, strangerRpa, irk, rpaResolver = resolver))
+        val nonAirPods = outOfCase.copyOf().apply { this[3] = 0x12; this[4] = 0x34 }
+        assertNull(BleProximityParser.parse(nonAirPods, rpa, irk, rpaResolver = resolver))
+    }
+
+    @Test
+    fun `BleAutoConnectPolicy enforces cooldown, 60s failure backoff, and 5m manual-disconnect suppression`() {
+        assertTrue(AppPreferences().bleAutoConnectEnabled)
+        assertEquals(BleAutoConnectTriggerMode.IN_EAR_OR_OUT_OF_CASE, AppPreferences().bleAutoConnectTriggerMode)
+
+        val policy = BleAutoConnectPolicy()
+        val closedPkt = BleProximityPacket(
+            modelId = 0x2024, lidOpen = false, lidStateReliable = true,
+            anyInEar = false, leftInEar = false, rightInEar = false,
+            bothInCase = true, atLeastOneBudOutOfCase = false, bothInClosedCase = true,
+        )
+        val awakePkt = BleProximityPacket(
+            modelId = 0x2024, lidOpen = false, lidStateReliable = false,
+            anyInEar = true, leftInEar = true, rightInEar = false,
+            bothInCase = false, atLeastOneBudOutOfCase = true, bothInClosedCase = false,
+        )
+
+        // First wake triggers connect; repeat within 25s hits COOLDOWN_ACTIVE; +25s triggers again
+        assertEquals(
+            BleAutoConnectPolicy.Decision.TriggerConnect,
+            policy.evaluate(1_000L, true, BleAutoConnectTriggerMode.IN_EAR_OR_OUT_OF_CASE, false, awakePkt),
+        )
+        assertEquals(
+            BleAutoConnectPolicy.Decision.Skip(BleAutoConnectPolicy.SkipReason.COOLDOWN_ACTIVE),
+            policy.evaluate(10_000L, true, BleAutoConnectTriggerMode.IN_EAR_OR_OUT_OF_CASE, false, awakePkt),
+        )
+        assertEquals(
+            BleAutoConnectPolicy.Decision.TriggerConnect,
+            policy.evaluate(26_000L, true, BleAutoConnectTriggerMode.IN_EAR_OR_OUT_OF_CASE, false, awakePkt),
+        )
+
+        // 2 consecutive failures arm 60s backoff
+        policy.onConnectAttemptFailed(27_000L) // failure 1
+        policy.onConnectAttemptFailed(28_000L) // failure 2 -> backoff until 88_000L
+        assertEquals(
+            BleAutoConnectPolicy.Decision.Skip(BleAutoConnectPolicy.SkipReason.FAILURE_BACKOFF_ACTIVE),
+            policy.evaluate(40_000L, true, BleAutoConnectTriggerMode.IN_EAR_OR_OUT_OF_CASE, false, awakePkt),
+        )
+        assertEquals(
+            BleAutoConnectPolicy.Decision.TriggerConnect,
+            policy.evaluate(88_000L, true, BleAutoConnectTriggerMode.IN_EAR_OR_OUT_OF_CASE, false, awakePkt),
+        )
+
+        // Fresh state transition (closed -> awake) resets failure backoff immediately
+        policy.onConnectAttemptFailed(89_000L)
+        policy.onConnectAttemptFailed(90_000L)
+        assertEquals(
+            BleAutoConnectPolicy.Decision.Skip(BleAutoConnectPolicy.SkipReason.NOT_AWAKE),
+            policy.evaluate(95_000L, true, BleAutoConnectTriggerMode.IN_EAR_OR_OUT_OF_CASE, false, closedPkt),
+        )
+        assertEquals(
+            BleAutoConnectPolicy.Decision.TriggerConnect,
+            policy.evaluate(120_000L, true, BleAutoConnectTriggerMode.IN_EAR_OR_OUT_OF_CASE, false, awakePkt),
+        )
+
+        // Manual disconnect suppresses reconnect for 5 minutes while continuously seen
+        policy.onManualDisconnect(200_000L)
+        assertTrue(policy.isManuallySuppressed(200_001L))
+        for (t in 210_000L..490_000L step 10_000L) {
+            assertEquals(
+                BleAutoConnectPolicy.Decision.Skip(BleAutoConnectPolicy.SkipReason.MANUAL_DISCONNECT_SUPPRESSED),
+                policy.evaluate(t, true, BleAutoConnectTriggerMode.IN_EAR_OR_OUT_OF_CASE, false, awakePkt),
+            )
+        }
+        assertEquals(
+            BleAutoConnectPolicy.Decision.TriggerConnect,
+            policy.evaluate(500_000L, true, BleAutoConnectTriggerMode.IN_EAR_OR_OUT_OF_CASE, false, awakePkt),
+        )
+
+        // >15s absence + wake resets manual-disconnect suppression immediately
+        policy.onManualDisconnect(600_000L)
+        assertEquals(
+            BleAutoConnectPolicy.Decision.TriggerConnect,
+            policy.evaluate(616_000L, true, BleAutoConnectTriggerMode.IN_EAR_OR_OUT_OF_CASE, false, awakePkt),
+        )
+
+        // Disabled / OFF / Already-connected guards
+        assertEquals(
+            BleAutoConnectPolicy.Decision.Skip(BleAutoConnectPolicy.SkipReason.DISABLED),
+            policy.evaluate(620_000L, false, BleAutoConnectTriggerMode.IN_EAR_OR_OUT_OF_CASE, false, awakePkt),
+        )
+        assertEquals(
+            BleAutoConnectPolicy.Decision.Skip(BleAutoConnectPolicy.SkipReason.DISABLED),
+            policy.evaluate(621_000L, true, BleAutoConnectTriggerMode.OFF, false, awakePkt),
+        )
+        assertEquals(
+            BleAutoConnectPolicy.Decision.Skip(BleAutoConnectPolicy.SkipReason.ALREADY_CONNECTED),
+            policy.evaluate(622_000L, true, BleAutoConnectTriggerMode.IN_EAR_OR_OUT_OF_CASE, true, awakePkt),
+        )
+
+        // DebugTraceFormatter includes BLE Auto-Connect summary and redacts RPAs/keys
+        val diag = DebugTraceFormatter.formatDiagnosticSummary(
+            appVersion = "0.6.4 (12)",
+            deviceSummary = "OnePlus / Android 17",
+            overlayStatus = "DISABLED_OK",
+            ignoringBatteryOptimizations = true,
+            canDrawOverlays = false,
+            hasBluetoothPrivileged = false,
+            vendorIdHelperSummary = "hookState=ACTIVE",
+            state = AirPodsState(
+                bleScannerState = BleAutoConnectScannerState.WATCHING,
+                bleWakeMatches = 3,
+                bleLastAutoConnectResult = "Wake on 5B:24:68:11:22:33",
+            ),
+            traces = listOf(TraceEntry(1L, "BLE", "IRK test", "0102030405060708090A0B0C0D0E0F10")),
+        )
+        assertTrue(diag.contains("bleAutoConnect=IN_EAR_OR_OUT_OF_CASE"))
+        assertTrue(diag.contains("bleScannerState=WATCHING"))
+        assertTrue(diag.contains("bleWakeMatches=3"))
+        assertTrue(diag.contains("5B:24:68:**:**:**"))
+        assertFalse(diag.contains("11:22:33"))
+        assertTrue(diag.contains("<REDACTED_MAGIC_KEYS>"))
+    }
 }
