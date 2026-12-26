@@ -7,6 +7,8 @@ import com.hcw7882.airpodsconnect.protocol.HandshakeProfile
 import com.hcw7882.airpodsconnect.protocol.IdleHandBackTimeout
 import com.hcw7882.airpodsconnect.protocol.MULTIPOINT_RELEASE_DELAY_OPTIONS_SEC
 import com.hcw7882.airpodsconnect.protocol.PopupStyle
+import com.hcw7882.airpodsconnect.protocol.normalizePeerMac
+import org.json.JSONObject
 
 class AppPreferencesStore(context: Context) {
     private val prefs = context.getSharedPreferences("airpods_connect_settings", Context.MODE_PRIVATE)
@@ -30,6 +32,7 @@ class AppPreferencesStore(context: Context) {
             "ble_auto_connect_trigger_mode",
             BleAutoConnectTriggerMode.IN_EAR_OR_OUT_OF_CASE.name,
         )
+        val aliases = loadPeerAliases(prefs.getString("peer_aliases_json", null))
         return AppPreferences(
             popupStyle = runCatching { PopupStyle.valueOf(styleName ?: "") }.getOrDefault(PopupStyle.FAST_PAIR_BANNER),
             suppressPopupWhenScreenOff = prefs.getBoolean("suppress_screen_off", true),
@@ -45,6 +48,8 @@ class AppPreferencesStore(context: Context) {
             bleAutoConnectEnabled = prefs.getBoolean("ble_auto_connect_enabled", true),
             bleAutoConnectTriggerMode = runCatching { BleAutoConnectTriggerMode.valueOf(bleTriggerName ?: "") }
                 .getOrDefault(BleAutoConnectTriggerMode.IN_EAR_OR_OUT_OF_CASE),
+            inEarAutoPauseEnabled = prefs.getBoolean("in_ear_auto_pause", true),
+            peerAliases = aliases,
             handshakeProfile = runCatching { HandshakeProfile.valueOf(handshakeName ?: "") }
                 .getOrDefault(defaultHandshake),
         )
@@ -55,6 +60,14 @@ class AppPreferencesStore(context: Context) {
             updated.multipointReleaseDelaySec
         } else {
             3
+        }
+        val aliasJson = JSONObject()
+        for ((rawMac, rawName) in updated.peerAliases) {
+            val mac = normalizePeerMac(rawMac)
+            val alias = rawName.trim().take(32)
+            if (mac.isNotEmpty() && alias.isNotEmpty()) {
+                aliasJson.put(mac, alias)
+            }
         }
         prefs.edit()
             .putString("popup_style", updated.popupStyle.name)
@@ -69,7 +82,27 @@ class AppPreferencesStore(context: Context) {
             .putInt("multipoint_release_delay_sec", validReleaseDelay)
             .putBoolean("ble_auto_connect_enabled", updated.bleAutoConnectEnabled)
             .putString("ble_auto_connect_trigger_mode", updated.bleAutoConnectTriggerMode.name)
+            .putBoolean("in_ear_auto_pause", updated.inEarAutoPauseEnabled)
+            .putString("peer_aliases_json", aliasJson.toString())
             .putString("handshake_profile", updated.handshakeProfile.name)
             .apply()
+    }
+
+    private fun loadPeerAliases(rawJson: String?): Map<String, String> {
+        if (rawJson.isNullOrBlank()) return emptyMap()
+        return runCatching {
+            val obj = JSONObject(rawJson)
+            buildMap {
+                val keys = obj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    val v = obj.optString(k, "").trim().take(32)
+                    val mac = normalizePeerMac(k)
+                    if (mac.isNotEmpty() && v.isNotEmpty()) {
+                        put(mac, v)
+                    }
+                }
+            }
+        }.getOrDefault(emptyMap())
     }
 }

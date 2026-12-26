@@ -56,6 +56,9 @@ class AirPodsForegroundService : Service(), AirPodsCommandHandler {
         private const val NOTIFICATION_ID = 1001
         private const val ALERT_NOTIFICATION_BASE_ID = 2000
         private const val BLE_WAKE_NOTIFICATION_ID = 2050
+        private const val OTA_DRIFT_NOTIFICATION_ID = 2060
+        private const val RUNTIME_PREFS_NAME = "airpods_connect_runtime"
+        private const val KEY_LAST_OTA_DRIFT_ALERT = "last_ota_drift_alert_key"
         private const val PENDING_MODE_TTL_MS = 15_000L
         private const val PASSIVE_JOIN_WINDOW_MS = 15_000L
         private const val BLE_CONNECT_TIMEOUT_MS = 12_000L
@@ -66,6 +69,7 @@ class AirPodsForegroundService : Service(), AirPodsCommandHandler {
         const val ACTION_CYCLE_MODE = "com.hcw7882.airpodsconnect.ACTION_CYCLE_MODE"
         const val ACTION_SET_MODE = "com.hcw7882.airpodsconnect.ACTION_SET_MODE"
         const val ACTION_TAKE_BACK_AUDIO = "com.hcw7882.airpodsconnect.ACTION_TAKE_BACK_AUDIO"
+        const val ACTION_CLAIM_AUDIO = "com.hcw7882.airpodsconnect.ACTION_CLAIM_AUDIO"
 
         const val EXTRA_DEVICE_ADDRESS = "extra_device_address"
         const val EXTRA_PROFILE_TYPE = "extra_profile_type"
@@ -104,6 +108,7 @@ class AirPodsForegroundService : Service(), AirPodsCommandHandler {
     private lateinit var caDucker: ConversationalAwarenessDucker
     private lateinit var popupManager: PopupOverlayManager
     private lateinit var autoHandoff: AutoHandoffController
+    private val inEarPlaybackController = InEarPlaybackController()
     private val popupTrigger = PopupTriggerEngine()
     private val batteryAlertEngine = BatteryAlertEngine()
 
@@ -154,6 +159,7 @@ class AirPodsForegroundService : Service(), AirPodsCommandHandler {
             VendorIdStatusClient.rawStatus.collect { raw ->
                 if (raw != null) {
                     AirPodsServiceBus.appendTrace("SYS", "VendorID IPC", raw)
+                    maybePostOtaDriftAlert(raw)
                     autoHandoff.onStateOrPrefsChanged()
                 }
             }
@@ -188,6 +194,9 @@ class AirPodsForegroundService : Service(), AirPodsCommandHandler {
                 AirPodsServiceBus.appendTrace("SYS", msg, "")
             },
             onOwnsConnectionRequested = { owns, reason ->
+                if (owns) {
+                    inEarPlaybackController.onLocalAudioResumedManually()
+                }
                 sessionManager.sendOwnsConnection(owns)
                 val actionLabel = if (owns) "Claimed audio (0x06=1)" else "Yielded audio (0x06=0)"
                 val msg = "$actionLabel: $reason"
@@ -248,6 +257,8 @@ class AirPodsForegroundService : Service(), AirPodsCommandHandler {
                 if (error != null) {
                     AirPodsServiceBus.appendTrace("SYS", "AACP Disconnected", error)
                 }
+                inEarPlaybackController.onDisconnected()
+                earRouter.reset()
                 caDucker.release()
                 AirPodsServiceBus.updateState {
                     it.copy(
@@ -315,7 +326,7 @@ class AirPodsForegroundService : Service(), AirPodsCommandHandler {
         when (intent?.action) {
             ACTION_CYCLE_MODE -> cycleListeningMode()
             ACTION_SET_MODE -> handleSetModeIntent(intent)
-            ACTION_TAKE_BACK_AUDIO -> takeBackAudio()
+            ACTION_TAKE_BACK_AUDIO, ACTION_CLAIM_AUDIO -> claimAudioOwnership()
             ACTION_PROFILE_STATE -> handleProfileIntent(intent)
             ACTION_START_AND_CONNECT, null -> {
                 val addr = intent?.getStringExtra(EXTRA_DEVICE_ADDRESS)
@@ -323,6 +334,52 @@ class AirPodsForegroundService : Service(), AirPodsCommandHandler {
             }
         }
         return START_STICKY
+    }
+
+    private fun maybePostOtaDriftAlert(rawStatus: String) {
+        val hookState = OplusConflictDetector.parseHookState(rawStatus)
+        if (hookState != com.hcw7882.airpodsconnect.transport.VendorIdHookState.FAIL_OPEN &&
+            hookState != com.hcw7882.airpodsconnect.transport.VendorIdHookState.BYPASSED_CRASH_LOOP
+        ) {
+            return
+        }
+        val bootCount = runCatching {
+            Settings.Global.getInt(contentResolver, Settings.Global.BOOT_COUNT, -1)
+        }.getOrDefault(-1)
+        val pidToken = Regex("""pid=(\d+)""").find(rawStatus)?.groupValues?.getOrNull(1) ?: "nopid"
+        val dedupeKey = "$bootCount:${hookState.name}:$pidToken"
+        val runtimePrefs = getSharedPreferences(RUNTIME_PREFS_NAME, Context.MODE_PRIVATE)
+        if (runtimePrefs.getString(KEY_LAST_OTA_DRIFT_ALERT, null) == dedupeKey) {
+            return
+        }
+        runtimePrefs.edit().putString(KEY_LAST_OTA_DRIFT_ALERT, dedupeKey).apply()
+
+        val nm = getSystemService(NotificationManager::class.java) ?: return
+        val openIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra(MainActivity.EXTRA_OPEN_SYSTEM_READINESS, true)
+        }
+        val pi = PendingIntent.getActivity(
+            this,
+            OTA_DRIFT_NOTIFICATION_ID,
+            openIntent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val title = if (hookState == com.hcw7882.airpodsconnect.transport.VendorIdHookState.BYPASSED_CRASH_LOOP) {
+            "Multipoint Helper Auto-Disabled"
+        } else {
+            "Multipoint Helper Fell Back Safely"
+        }
+        val body = "A ColorOS update or Bluetooth restart triggered safe fallback. Tap to open System Readiness."
+        val notif = NotificationCompat.Builder(this, AirPodsApplication.CHANNEL_ALERTS)
+            .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
+            .setContentTitle(title)
+            .setContentText(body)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+            .setAutoCancel(true)
+            .setContentIntent(pi)
+            .build()
+        runCatching { nm.notify(OTA_DRIFT_NOTIFICATION_ID, notif) }
     }
 
     override fun onDestroy() {
@@ -501,26 +558,28 @@ class AirPodsForegroundService : Service(), AirPodsCommandHandler {
     }
 
     override fun takeBackAudio() {
+        claimAudioOwnership()
+    }
+
+    override fun claimAudioOwnership() {
         FastPairBannerNotifier.cancelTakeover(this)
         val bonded = findBondedAirPods()
         val state = AirPodsServiceBus.state.value
         if (state.isAacpConnected) {
-            sessionManager.sendClaimAudio()
+            sessionManager.sendOwnsConnection(true)
+            autoHandoff.onOwnershipConfirmed(true)
         }
         val privileged = bonded?.let { autoHandoff.connectAudioProfiles(it) } ?: false
         if (!state.isAacpConnected) {
             connectPreferredAirPods()
         }
-        AirPodsServiceBus.updateState {
-            it.copy(
-                handoffStatus = if (privileged || state.isAacpConnected) {
-                    "Requested audio ownership back"
-                } else {
-                    "Reconnect triggered (install :ksu-systemapp for silent A2DP pull)"
-                }
-            )
+        val msg = if (privileged || state.isAacpConnected) {
+            "Manual audio claim (0x06=1)"
+        } else {
+            "Reconnect triggered (install system-app module for silent A2DP pull)"
         }
-        AirPodsServiceBus.appendTrace("SYS", "Take Back audio requested", bonded?.address ?: "")
+        AirPodsServiceBus.updateState { it.copy(handoffStatus = msg) }
+        AirPodsServiceBus.appendTrace("SYS", "Manual audio claim (0x06=1)", bonded?.address ?: "")
     }
 
     @SuppressLint("MissingPermission")
@@ -893,6 +952,28 @@ class AirPodsForegroundService : Service(), AirPodsCommandHandler {
                 autoHandoff.onStateOrPrefsChanged()
             }
             is AacpEvent.EarDetectionReport -> {
+                val remoteOwns = state.multipointState == MultipointState.OTHER_DEVICE_ACTIVE
+                val localPlaying = autoHandoff.isLocalAudioActive()
+                val earAction = inEarPlaybackController.onEarStateChanged(
+                    nowMs = System.currentTimeMillis(),
+                    earState = state.earState,
+                    localAudioPlaying = localPlaying,
+                    remotePeerOwnsAudio = remoteOwns,
+                    enabled = state.preferences.inEarAutoPauseEnabled && state.features.earDetectionEnabled,
+                )
+                when (earAction) {
+                    InEarPlaybackController.Action.PAUSE_MEDIA -> {
+                        if (autoHandoff.dispatchMediaPause()) {
+                            AirPodsServiceBus.appendTrace("EAR", "Auto-paused local media", "")
+                        }
+                    }
+                    InEarPlaybackController.Action.RESUME_MEDIA -> {
+                        if (autoHandoff.dispatchMediaPlay()) {
+                            AirPodsServiceBus.appendTrace("EAR", "Auto-resumed local media", "")
+                        }
+                    }
+                    InEarPlaybackController.Action.NONE -> Unit
+                }
                 autoHandoff.onStateOrPrefsChanged()
                 serviceScope.launch {
                     earRouter.onEarStateChanged(

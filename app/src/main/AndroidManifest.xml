@@ -36,9 +36,10 @@
             android:foregroundServiceType="connectedDevice" />
 
         <service
-            android:name=".tile.AirPodsQuickSettingsTile"
+            android:name=".tile.AirPodsNoiseControlTileService"
             android:exported="true"
-            android:label="AirPods ANC"
+            android:icon="@drawable/ic_qs_airpods"
+            android:label="AirPods Noise Control"
             android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
             <intent-filter>
                 <action android:name="android.service.quicksettings.action.QS_TILE" />

@@ -193,11 +193,28 @@ class AutoHandoffController(
     fun pauseLocalMediaPlayback(): Boolean {
         val am = audioManager ?: return false
         if (!am.isMusicActive && !playbackActiveFromCallback) return false
-        val eventTime = SystemClock.uptimeMillis()
-        am.dispatchMediaKeyEvent(KeyEvent(eventTime, eventTime, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PAUSE, 0))
-        am.dispatchMediaKeyEvent(KeyEvent(eventTime, eventTime, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PAUSE, 0))
+        dispatchMediaKey(KeyEvent.KEYCODE_MEDIA_PAUSE)
         Log.i(TAG, "AutoHandoff: dispatched KEYCODE_MEDIA_PAUSE after remote audio claim")
         return true
+    }
+
+    fun dispatchMediaPause(): Boolean {
+        audioManager ?: return false
+        dispatchMediaKey(KeyEvent.KEYCODE_MEDIA_PAUSE)
+        return true
+    }
+
+    fun dispatchMediaPlay(): Boolean {
+        audioManager ?: return false
+        dispatchMediaKey(KeyEvent.KEYCODE_MEDIA_PLAY)
+        return true
+    }
+
+    private fun dispatchMediaKey(keyCode: Int) {
+        val am = audioManager ?: return
+        val eventTime = SystemClock.uptimeMillis()
+        am.dispatchMediaKeyEvent(KeyEvent(eventTime, eventTime, KeyEvent.ACTION_DOWN, keyCode, 0))
+        am.dispatchMediaKeyEvent(KeyEvent(eventTime, eventTime, KeyEvent.ACTION_UP, keyCode, 0))
     }
 
     fun onVerifiedBleReport(report: BleProximityReport, nowMs: Long = System.currentTimeMillis()) {

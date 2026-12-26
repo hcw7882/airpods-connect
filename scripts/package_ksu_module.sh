@@ -25,7 +25,7 @@ if [ ! -f "$APK_PATH" ]; then
 fi
 
 STAGE_DIR="build/ksu-stage"
-OUT_ZIP="build/airpods-connect-ksu-v0.6.4-${VARIANT}.zip"
+OUT_ZIP="build/airpods-connect-ksu-v0.7.0-${VARIANT}.zip"
 
 rm -rf "$STAGE_DIR" "$OUT_ZIP"
 mkdir -p "$STAGE_DIR/system/priv-app/AirPodsConnect"

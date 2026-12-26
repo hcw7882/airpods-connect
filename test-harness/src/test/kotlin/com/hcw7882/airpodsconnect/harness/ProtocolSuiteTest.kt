@@ -1327,4 +1327,94 @@ class ProtocolSuiteTest {
         assertFalse(diag.contains("11:22:33"))
         assertTrue(diag.contains("<REDACTED_MAGIC_KEYS>"))
     }
+
+    @Test
+    fun `InEarPlaybackController handles local pause, 30s resume grace, remote-peer guard, disable, and resets`() {
+        assertTrue(AppPreferences().inEarAutoPauseEnabled)
+        val controller = InEarPlaybackController(graceWindowMs = 30_000L)
+
+        // Initial observation seeds silently
+        assertEquals(
+            InEarPlaybackController.Action.NONE,
+            controller.onEarStateChanged(1_000L, leftInEar = true, rightInEar = true, localAudioPlaying = true, remotePeerOwnsAudio = false, enabled = true),
+        )
+
+        // Remove one bud during local playback -> PAUSE_MEDIA
+        assertEquals(
+            InEarPlaybackController.Action.PAUSE_MEDIA,
+            controller.onEarStateChanged(5_000L, leftInEar = true, rightInEar = false, localAudioPlaying = true, remotePeerOwnsAudio = false, enabled = true),
+        )
+        assertTrue(controller.hasPendingResume(20_000L))
+
+        // Return both buds within 30 s -> RESUME_MEDIA
+        assertEquals(
+            InEarPlaybackController.Action.RESUME_MEDIA,
+            controller.onEarStateChanged(20_000L, leftInEar = true, rightInEar = true, localAudioPlaying = false, remotePeerOwnsAudio = false, enabled = true),
+        )
+        assertFalse(controller.hasPendingResume(20_500L))
+
+        // Remove bud again, wait >30 s, return both -> NONE (grace window expired)
+        assertEquals(
+            InEarPlaybackController.Action.PAUSE_MEDIA,
+            controller.onEarStateChanged(30_000L, leftInEar = false, rightInEar = true, localAudioPlaying = true, remotePeerOwnsAudio = false, enabled = true),
+        )
+        assertFalse(controller.hasPendingResume(61_000L))
+        assertEquals(
+            InEarPlaybackController.Action.NONE,
+            controller.onEarStateChanged(61_000L, leftInEar = true, rightInEar = true, localAudioPlaying = false, remotePeerOwnsAudio = false, enabled = true),
+        )
+
+        // Suppressed while remote peer owns audio (e.g., iPhone playback)
+        assertEquals(
+            InEarPlaybackController.Action.NONE,
+            controller.onEarStateChanged(70_000L, leftInEar = true, rightInEar = false, localAudioPlaying = true, remotePeerOwnsAudio = true, enabled = true),
+        )
+        assertEquals(
+            InEarPlaybackController.Action.NONE,
+            controller.onEarStateChanged(72_000L, leftInEar = true, rightInEar = true, localAudioPlaying = false, remotePeerOwnsAudio = true, enabled = true),
+        )
+
+        // Suppressed when disabled
+        assertEquals(
+            InEarPlaybackController.Action.NONE,
+            controller.onEarStateChanged(80_000L, leftInEar = false, rightInEar = true, localAudioPlaying = true, remotePeerOwnsAudio = false, enabled = false),
+        )
+
+        // Cleared on manual resume
+        controller.onEarStateChanged(85_000L, leftInEar = true, rightInEar = true, localAudioPlaying = true, remotePeerOwnsAudio = false, enabled = true)
+        assertEquals(
+            InEarPlaybackController.Action.PAUSE_MEDIA,
+            controller.onEarStateChanged(90_000L, leftInEar = true, rightInEar = false, localAudioPlaying = true, remotePeerOwnsAudio = false, enabled = true),
+        )
+        controller.onLocalAudioResumedManually()
+        assertFalse(controller.hasPendingResume(91_000L))
+        assertEquals(
+            InEarPlaybackController.Action.NONE,
+            controller.onEarStateChanged(95_000L, leftInEar = true, rightInEar = true, localAudioPlaying = false, remotePeerOwnsAudio = false, enabled = true),
+        )
+
+        // Cleared on disconnect (next event seeds silently instead of triggering PAUSE_MEDIA)
+        assertEquals(
+            InEarPlaybackController.Action.PAUSE_MEDIA,
+            controller.onEarStateChanged(100_000L, leftInEar = true, rightInEar = false, localAudioPlaying = true, remotePeerOwnsAudio = false, enabled = true),
+        )
+        controller.onDisconnected()
+        assertFalse(controller.hasPendingResume(101_000L))
+        assertEquals(
+            InEarPlaybackController.Action.NONE,
+            controller.onEarStateChanged(102_000L, leftInEar = false, rightInEar = false, localAudioPlaying = true, remotePeerOwnsAudio = false, enabled = true),
+        )
+    }
+
+    @Test
+    fun `resolvePeerDisplayName prefers aliases case-insensitively with clean defaults`() {
+        val aliases = mapOf(
+            "aa:11:22:33:44:55" to "OnePlus 15",
+            "BB:66:77:88:99:00" to "iPhone 16 Pro",
+        )
+        assertEquals("OnePlus 15", resolvePeerDisplayName("AA:11:22:33:44:55", isLocal = true, aliases = aliases))
+        assertEquals("iPhone 16 Pro", resolvePeerDisplayName("bb:66:77:88:99:00", isLocal = false, aliases = aliases))
+        assertEquals("This Phone", resolvePeerDisplayName("11:22:33:44:55:66", isLocal = true, aliases = emptyMap()))
+        assertEquals("Connected Device (44:55)", resolvePeerDisplayName("AA:11:22:33:44:55", isLocal = false, aliases = emptyMap()))
+    }
 }

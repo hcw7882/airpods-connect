@@ -284,6 +284,8 @@ data class AppPreferences(
     val multipointReleaseDelaySec: Int = 3,
     val bleAutoConnectEnabled: Boolean = true,
     val bleAutoConnectTriggerMode: BleAutoConnectTriggerMode = BleAutoConnectTriggerMode.IN_EAR_OR_OUT_OF_CASE,
+    val inEarAutoPauseEnabled: Boolean = true,
+    val peerAliases: Map<String, String> = emptyMap(),
     val handshakeProfile: HandshakeProfile = HandshakeProfile.AUTO_V8_WITH_V2_FALLBACK,
 )
 
@@ -395,6 +397,22 @@ fun isAppleVendorIdValue(raw: String?): Boolean {
         normalized == "004C" ||
         normalized == "4C" ||
         normalized == "76"
+}
+
+fun normalizePeerMac(mac: String): String = mac.trim().uppercase()
+
+fun resolvePeerDisplayName(
+    mac: String,
+    isLocal: Boolean,
+    aliases: Map<String, String>,
+): String {
+    val normalized = normalizePeerMac(mac)
+    val alias = aliases[normalized]?.trim()?.takeIf { it.isNotEmpty() }
+        ?: aliases.entries.firstOrNull { it.key.equals(normalized, ignoreCase = true) }?.value?.trim()?.takeIf { it.isNotEmpty() }
+    if (alias != null) return alias
+    if (isLocal) return "This Phone"
+    val suffix = normalized.takeLast(5).ifEmpty { "Peer" }
+    return "Connected Device ($suffix)"
 }
 
 fun ByteArray.toHexString(): String = joinToString(" ") { "%02X".format(it.toInt() and 0xFF) }
